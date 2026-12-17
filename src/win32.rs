@@ -97,7 +97,9 @@ pub struct InstanceGuard(#[allow(dead_code)] HANDLE);
 /// `None` if another copy of the widget is already running.
 pub fn single_instance() -> Option<InstanceGuard> {
     unsafe {
-        let h = CreateMutexW(None, true, w!("Local\\TweekNotes.SingleInstance")).ok()?;
+        // dev builds get their own names, so they can run next to an installed copy
+        let name = if cfg!(debug_assertions) { w!("Local\\TweekNotes.Dev.SingleInstance") } else { w!("Local\\TweekNotes.SingleInstance") };
+        let h = CreateMutexW(None, true, name).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return None;
         }
@@ -105,7 +107,8 @@ pub fn single_instance() -> Option<InstanceGuard> {
     }
 }
 
-const ACTIVATE_EVENT: windows::core::PCWSTR = w!("Local\\TweekNotes.Activate");
+const ACTIVATE_EVENT: windows::core::PCWSTR =
+    if cfg!(debug_assertions) { w!("Local\\TweekNotes.Dev.Activate") } else { w!("Local\\TweekNotes.Activate") };
 
 /// Second launch (e.g. the Start Menu shortcut while the widget runs): poke the running
 /// copy, and let it take the foreground, since this process got it from the click.
@@ -148,16 +151,76 @@ pub fn is_topmost(window: &slint::Window) -> bool {
     hwnd(window).is_some_and(|h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0)
 }
 
-/// Above every other app until `lower` is called.
-pub fn raise(window: &slint::Window, focus: bool) {
-    set_z(window, HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE);
-    if focus {
-        if let Some(hwnd) = hwnd(window) {
-            unsafe {
-                let _ = SetForegroundWindow(hwnd);
+/// True if another app's visible window sits above this one and overlaps it.
+pub fn is_covered(window: &slint::Window) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        WS_EX_TRANSPARENT,
+    };
+    let Some(me) = hwnd(window) else { return false };
+    let pid = std::process::id();
+    unsafe {
+        let mut mine = RECT::default();
+        if GetWindowRect(me, &mut mine).is_err() {
+            return false;
+        }
+        let mut h = me;
+        while let Ok(prev) = GetWindow(h, GW_HWNDPREV) {
+            if prev.0.is_null() {
+                break;
+            }
+            h = prev;
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut owner));
+            if owner == pid || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            // click-through overlays and small tool popups don't hide the notes
+            if ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0) as isize != 0 {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
+            if cloaked != 0 {
+                continue;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_err() {
+                continue;
+            }
+            if r.left < mine.right && mine.left < r.right && r.top < mine.bottom && mine.top < r.bottom {
+                return true;
             }
         }
     }
+    false
+}
+
+/// Above every other app, full-screen ones included, until `lower` is called.
+pub fn raise(window: &slint::Window, focus: bool) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId};
+    set_z(window, HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    let Some(hwnd) = hwnd(window) else { return };
+    if focus {
+        unsafe {
+            // Windows only lets the app the user is in hand over focus, so borrow its input
+            // queue for a moment; a full-screen app that is itself on top then drops behind us.
+            let fg = GetForegroundWindow();
+            let fg_thread = GetWindowThreadProcessId(fg, None);
+            let me = GetCurrentThreadId();
+            let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(me, fg_thread, false);
+            }
+        }
+    }
+    // again, now that we may be active: top of the always-on-top band
+    set_z(window, HWND_TOPMOST, SWP_NOACTIVATE);
 }
 
 /// Back to a normal window, behind the other apps, like before `raise`.

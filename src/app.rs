@@ -1290,7 +1290,11 @@ impl App {
     pub fn toggle_raised(&mut self) {
         // Go by what's on screen, not just our flag: if the notes aren't really on top
         // any more (hidden, or another app got above them), this click raises them again.
-        let really_up = !self.hidden && self.notes.iter().any(|n| crate::win32::is_topmost(n.ui.window()));
+        // (a maximized or full-screen app the user clicked into counts as "not up")
+        let really_up = !self.hidden
+            && self.notes.iter().any(|n| {
+                crate::win32::is_topmost(n.ui.window()) && !crate::win32::is_covered(n.ui.window())
+            });
         let state = self.raised.take().filter(|_| really_up);
         match state {
             Some(was_hidden) => {
@@ -1305,9 +1309,12 @@ impl App {
             None => {
                 let was_hidden = self.hidden;
                 self.set_hidden(false);
-                for (i, n) in self.notes.iter().enumerate() {
+                for n in self.notes.iter().rev() {
                     // Slint owns the window level, so set it there too or it resets it
                     n.ui.set_on_top(true);
+                }
+                // first note last, so it ends up in front with the keyboard focus
+                for (i, n) in self.notes.iter().enumerate().rev() {
                     crate::win32::raise(n.ui.window(), i == 0);
                 }
                 self.raised = Some(was_hidden);
