@@ -2,7 +2,7 @@
 ; Build: cargo build --release, then  ISCC installer\tweeknotes.iss
 
 #define AppName "Tweek Notes"
-#define AppVersion "0.2.3"
+#define AppVersion "0.2.0"
 #define AppExe "tweekwidget.exe"
 
 [Setup]
