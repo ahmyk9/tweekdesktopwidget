@@ -40,6 +40,7 @@ The key is saved in Windows Credential Manager on your PC and is only ever sent 
 | ⚙ gear | Change the API key, theme, refresh interval and launch at startup |
 | Drag the header / edges | Move or resize the note |
 | Tray icon | Show/hide notes, add a note (up to 3), refresh, quit |
+| Start Menu **Tweek Notes** again | Bring the notes on top of all apps; click again to put them back |
 
 ## Follows your Tweek settings
 

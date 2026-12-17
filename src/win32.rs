@@ -3,12 +3,15 @@
 use std::ffi::c_void;
 
 use slint::winit_030::{WinitWindowAccessor, winit};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowLongPtrW,
-    SetWindowPos, SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    ASFW_ANY, AllowSetForegroundWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
+    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::w;
 
@@ -99,6 +102,61 @@ pub fn single_instance() -> Option<InstanceGuard> {
         }
         Some(InstanceGuard(h))
     }
+}
+
+const ACTIVATE_EVENT: windows::core::PCWSTR = w!("Local\\TweekNotes.Activate");
+
+/// Second launch (e.g. the Start Menu shortcut while the widget runs): poke the running
+/// copy, and let it take the foreground, since this process got it from the click.
+pub fn signal_running_instance() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, ACTIVATE_EVENT) {
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Call `on_signal` (on a background thread) each time another launch pokes us.
+pub fn listen_for_activation(on_signal: impl Fn() + Send + 'static) {
+    let Ok(h) = (unsafe { CreateEventW(None, false, false, ACTIVATE_EVENT) }) else { return };
+    let raw = h.0 as isize; // HANDLE isn't Send; the event lives for the whole process
+    std::thread::Builder::new()
+        .name("activate-listener".into())
+        .spawn(move || {
+            let h = HANDLE(raw as *mut c_void);
+            while unsafe { WaitForSingleObject(h, INFINITE) } == WAIT_OBJECT_0 {
+                on_signal();
+            }
+        })
+        .ok();
+}
+
+fn set_z(window: &slint::Window, after: HWND, flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS) {
+    if let Some(hwnd) = hwnd(window) {
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | flags);
+        }
+    }
+}
+
+/// Above every other app until `lower` is called.
+pub fn raise(window: &slint::Window, focus: bool) {
+    set_z(window, HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    if focus {
+        if let Some(hwnd) = hwnd(window) {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+/// Back to a normal window, behind the other apps, like before `raise`.
+pub fn lower(window: &slint::Window) {
+    set_z(window, HWND_NOTOPMOST, SWP_NOACTIVATE);
+    set_z(window, HWND_BOTTOM, SWP_NOACTIVATE);
 }
 
 /// True if the Tweek desktop app has registered its `tweek://` link handler.

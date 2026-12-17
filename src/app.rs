@@ -124,6 +124,8 @@ pub struct App {
     last_local_read: Option<Instant>,
     carry_in_flight: bool,
     colors_loaded: bool,
+    /// Set while a Start Menu launch has the notes on top; holds whether they were hidden.
+    raised: Option<bool>,
     poll_timer: Timer,
     tick_timer: Timer,
     refetch_timer: Timer,
@@ -164,6 +166,7 @@ pub fn start(tx: worker::Sender) {
         last_local_read: None,
         carry_in_flight: false,
         colors_loaded: false,
+        raised: None,
         poll_timer: Timer::default(),
         tick_timer: Timer::default(),
         refetch_timer: Timer::default(),
@@ -1282,9 +1285,35 @@ impl App {
         }
     }
 
+    /// Start Menu launch while running: first time, bring the notes above every app
+    /// (showing them if hidden); next time, put them back as they were.
+    pub fn toggle_raised(&mut self) {
+        match self.raised.take() {
+            Some(was_hidden) => {
+                for n in &self.notes {
+                    crate::win32::lower(n.ui.window());
+                }
+                if was_hidden {
+                    self.set_hidden(true);
+                }
+            }
+            None => {
+                let was_hidden = self.hidden;
+                self.set_hidden(false);
+                for (i, n) in self.notes.iter().enumerate() {
+                    crate::win32::raise(n.ui.window(), i == 0);
+                }
+                self.raised = Some(was_hidden);
+            }
+        }
+    }
+
     pub fn set_hidden(&mut self, hidden: bool) {
         if hidden == self.hidden {
             return;
+        }
+        if hidden {
+            self.raised = None;
         }
         if hidden {
             self.save_geoms();

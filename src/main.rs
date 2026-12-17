@@ -18,7 +18,18 @@ slint::include_modules!();
 
 fn main() {
     // One widget at a time (autostart + a manual launch would otherwise double up).
-    let Some(_instance) = win32::single_instance() else { return };
+    // Launching again (Start Menu, desktop shortcut) toggles the running widget's notes
+    // between on top of everything and back where they were.
+    let Some(_instance) = win32::single_instance() else {
+        win32::signal_running_instance();
+        return;
+    };
+    win32::listen_for_activation(|| {
+        let _ = slint::invoke_from_event_loop(|| {
+            app::with_app(|a| a.toggle_raised());
+            tray::refresh_labels();
+        });
+    });
 
     slint::BackendSelector::new()
         .backend_name("winit".into())
