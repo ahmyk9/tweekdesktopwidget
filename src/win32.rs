@@ -3,15 +3,12 @@
 use std::ffi::c_void;
 
 use slint::winit_030::{WinitWindowAccessor, winit};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
-};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
-    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowLongPtrW,
+    SetWindowPos, SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::w;
 
@@ -26,22 +23,21 @@ pub fn hwnd(window: &slint::Window) -> Option<HWND> {
 }
 
 /// Drop the taskbar button (and Alt+Tab entry) by making the window a tool window,
-/// keeping its place in the stacking order.
+/// then re-assert topmost so always-on-top survives the style change.
 pub fn make_tool_window(window: &slint::Window) -> bool {
     let Some(hwnd) = hwnd(window) else { return false };
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let new = (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
-        // apply the style change without touching the stacking order (on-top is Slint's)
         let _ = SetWindowPos(
             hwnd,
-            None,
+            Some(HWND_NOTOPMOST),
             0,
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
     true
@@ -97,136 +93,12 @@ pub struct InstanceGuard(#[allow(dead_code)] HANDLE);
 /// `None` if another copy of the widget is already running.
 pub fn single_instance() -> Option<InstanceGuard> {
     unsafe {
-        // dev builds get their own names, so they can run next to an installed copy
-        let name = if cfg!(debug_assertions) { w!("Local\\TweekNotes.Dev.SingleInstance") } else { w!("Local\\TweekNotes.SingleInstance") };
-        let h = CreateMutexW(None, true, name).ok()?;
+        let h = CreateMutexW(None, true, w!("Local\\TweekNotes.SingleInstance")).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return None;
         }
         Some(InstanceGuard(h))
     }
-}
-
-const ACTIVATE_EVENT: windows::core::PCWSTR =
-    if cfg!(debug_assertions) { w!("Local\\TweekNotes.Dev.Activate") } else { w!("Local\\TweekNotes.Activate") };
-
-/// Second launch (e.g. the Start Menu shortcut while the widget runs): poke the running
-/// copy, and let it take the foreground, since this process got it from the click.
-pub fn signal_running_instance() {
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, ACTIVATE_EVENT) {
-            let _ = SetEvent(h);
-            let _ = CloseHandle(h);
-        }
-    }
-}
-
-/// Call `on_signal` (on a background thread) each time another launch pokes us.
-pub fn listen_for_activation(on_signal: impl Fn() + Send + 'static) {
-    let Ok(h) = (unsafe { CreateEventW(None, false, false, ACTIVATE_EVENT) }) else { return };
-    let raw = h.0 as isize; // HANDLE isn't Send; the event lives for the whole process
-    std::thread::Builder::new()
-        .name("activate-listener".into())
-        .spawn(move || {
-            let h = HANDLE(raw as *mut c_void);
-            while unsafe { WaitForSingleObject(h, INFINITE) } == WAIT_OBJECT_0 {
-                on_signal();
-            }
-        })
-        .ok();
-}
-
-fn set_z(window: &slint::Window, after: HWND, flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS) {
-    if let Some(hwnd) = hwnd(window) {
-        unsafe {
-            let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | flags);
-        }
-    }
-}
-
-/// True if the window is currently above all normal windows.
-pub fn is_topmost(window: &slint::Window) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
-    hwnd(window).is_some_and(|h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0)
-}
-
-/// True if another app's visible window sits above this one and overlaps it.
-pub fn is_covered(window: &slint::Window) -> bool {
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GW_HWNDPREV, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        WS_EX_TRANSPARENT,
-    };
-    let Some(me) = hwnd(window) else { return false };
-    let pid = std::process::id();
-    unsafe {
-        let mut mine = RECT::default();
-        if GetWindowRect(me, &mut mine).is_err() {
-            return false;
-        }
-        let mut h = me;
-        while let Ok(prev) = GetWindow(h, GW_HWNDPREV) {
-            if prev.0.is_null() {
-                break;
-            }
-            h = prev;
-            let mut owner = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut owner));
-            if owner == pid || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
-                continue;
-            }
-            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            // click-through overlays and small tool popups don't hide the notes
-            if ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0) as isize != 0 {
-                continue;
-            }
-            let mut cloaked = 0u32;
-            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
-            if cloaked != 0 {
-                continue;
-            }
-            let mut r = RECT::default();
-            if GetWindowRect(h, &mut r).is_err() {
-                continue;
-            }
-            if r.left < mine.right && mine.left < r.right && r.top < mine.bottom && mine.top < r.bottom {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Above every other app, full-screen ones included, until `lower` is called.
-pub fn raise(window: &slint::Window, focus: bool) {
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId};
-    set_z(window, HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE);
-    let Some(hwnd) = hwnd(window) else { return };
-    if focus {
-        unsafe {
-            // Windows only lets the app the user is in hand over focus, so borrow its input
-            // queue for a moment; a full-screen app that is itself on top then drops behind us.
-            let fg = GetForegroundWindow();
-            let fg_thread = GetWindowThreadProcessId(fg, None);
-            let me = GetCurrentThreadId();
-            let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-            if attached {
-                let _ = AttachThreadInput(me, fg_thread, false);
-            }
-        }
-    }
-    // again, now that we may be active: top of the always-on-top band
-    set_z(window, HWND_TOPMOST, SWP_NOACTIVATE);
-}
-
-/// Back to a normal window, behind the other apps, like before `raise`.
-pub fn lower(window: &slint::Window) {
-    set_z(window, HWND_NOTOPMOST, SWP_NOACTIVATE);
-    set_z(window, HWND_BOTTOM, SWP_NOACTIVATE);
 }
 
 /// True if the Tweek desktop app has registered its `tweek://` link handler.
