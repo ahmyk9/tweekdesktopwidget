@@ -75,9 +75,47 @@ pub fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
 }
 
-#[cfg(test)]
+/// Stand-in "day" for a calendar's someday lists, so they share the day cache and fetch
+/// paths. Far in the future, so it is never "today" and never pruned as old.
+pub fn someday() -> NaiveDate {
+    NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date")
+}
+
+/// Format a day the way Tweek's profile says, e.g. "MM-DD-YYYY" -> "12-17-2026".
+pub fn format_date(day: NaiveDate, fmt: &str) -> String {
+    use chrono::Datelike;
+    fmt.replace("YYYY", &format!("{:04}", day.year()))
+        .replace("YY", &format!("{:02}", day.year() % 100))
+        .replace("MM", &format!("{:02}", day.month()))
+        .replace("DD", &format!("{:02}", day.day()))
+}
+
+/// Week number with weeks starting on `starts_on` (0 = Sunday … 6 = Saturday).
+/// Monday uses ISO weeks, like Tweek; other starts count from the week holding Jan 1.
+pub fn week_number(day: NaiveDate, starts_on: u32) -> u32 {
+    use chrono::Datelike;
+    if starts_on == 1 {
+        return day.iso_week().week();
+    }
+    let jan1 = NaiveDate::from_ymd_opt(day.year(), 1, 1).expect("valid date");
+    let offset = (jan1.weekday().num_days_from_sunday() + 7 - starts_on % 7) % 7;
+    (day.ordinal0() + offset) / 7 + 1
+}
+
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_dates_and_weeks() {
+        let d = parse_ymd("2026-12-17").unwrap();
+        assert_eq!(format_date(d, "MM-DD-YYYY"), "12-17-2026");
+        assert_eq!(format_date(d, "DD/MM/YY"), "17/12/26");
+        assert_eq!(week_number(d, 1), 51);
+        assert_eq!(week_number(parse_ymd("2026-12-28").unwrap(), 1), 53);
+        // Sunday start: Jan 1 2026 is a Thursday, so Jan 4 (Sunday) begins week 2
+        assert_eq!(week_number(parse_ymd("2026-01-03").unwrap(), 0), 1);
+        assert_eq!(week_number(parse_ymd("2026-01-04").unwrap(), 0), 2);
+    }
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()

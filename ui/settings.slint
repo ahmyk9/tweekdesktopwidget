@@ -30,6 +30,48 @@ component Segment inherits Rectangle {
     }
 }
 
+// pill switch, like Tweek's own settings
+component Switch inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> on;
+    in property <bool> enabled: true;
+    height: 32px;
+    HorizontalLayout {
+        Text {
+            text: root.text;
+            color: root.enabled ? Theme.fg : Theme.subtle;
+            font-size: 14.5px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 40px;
+                height: 22px;
+                border-radius: 11px;
+                background: root.on ? Theme.fg : Theme.outline;
+                opacity: root.enabled ? 1 : 0.55;
+                animate background { duration: 120ms; }
+                Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    y: 3px;
+                    x: root.on ? parent.width - self.width - 3px : 3px;
+                    background: root.on ? Theme.bg : Theme.fg;
+                    animate x { duration: 120ms; }
+                }
+            }
+        }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.on = !root.on; }
+    }
+}
+
 component RoundIcon inherits Rectangle {
     in property <string> commands;
     callback clicked;
@@ -63,7 +105,7 @@ export component SettingsWindow inherits Window {
     background: Theme.bg;
     default-font-family: Theme.body-font;
     width: 380px;
-    height: 560px;
+    height: 780px;
 
     in property <bool> has-key;
     in property <[string]> calendars: ["Default calendar"];
@@ -74,6 +116,14 @@ export component SettingsWindow inherits Window {
     in property <string> reads-today: "0";
     in property <string> key-status;
 
+    // Tweek's task options: read-only while they come from the Tweek app
+    in property <bool> prefs-synced;
+    in-out property <bool> move-uncompleted;
+    in-out property <bool> move-recurring;
+    in-out property <bool> sort-timed;
+    in-out property <bool> sort-completed;
+    in-out property <bool> hide-completed;
+
     callback drag();
     callback close();
     callback save-key(string);
@@ -81,6 +131,9 @@ export component SettingsWindow inherits Window {
     callback save();
 
     init => {
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed dark => {
         Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
     }
 
@@ -141,6 +194,26 @@ export component SettingsWindow inherits Window {
                 if root.has-key: TextButton { text: "remove key"; destructive: true; clicked => { root.remove-key(); } }
             }
             if root.key-status != "": Text { text: root.key-status; color: Theme.faint; font-size: 12px; }
+
+            Rectangle { height: 8px; }
+            Label { text: "Tasks"; }
+            Text {
+                text: root.prefs-synced
+                    ? "Synced with your Tweek app. Change these in Tweek."
+                    : "Tweek app not found on this PC, so set them here.";
+                color: Theme.faint;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            Switch { text: "Move uncompleted tasks"; on <=> root.move-uncompleted; enabled: !root.prefs-synced; }
+            Switch {
+                text: "Include recurring tasks";
+                on <=> root.move-recurring;
+                enabled: !root.prefs-synced && root.move-uncompleted;
+            }
+            Switch { text: "Sort timed tasks"; on <=> root.sort-timed; enabled: !root.prefs-synced; }
+            Switch { text: "Sort completed tasks"; on <=> root.sort-completed; enabled: !root.prefs-synced; }
+            Switch { text: "Hide completed tasks"; on <=> root.hide-completed; enabled: !root.prefs-synced; }
 
             Rectangle { height: 8px; }
             Label { text: "Calendar"; }

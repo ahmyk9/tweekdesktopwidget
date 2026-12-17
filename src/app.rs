@@ -13,10 +13,16 @@ use slint_borderless_windows::{TitlebarSetup, WindowFrame};
 
 use crate::api::{self, ApiError};
 use crate::cache::{Cache, FRESH_SECS};
-use crate::config::{self, Config, MAX_NOTES, ThemeMode, WindowGeom};
-use crate::dates::{self, today};
+use crate::config::{self, Config, MAX_NOTES, TaskPrefs, ThemeMode, WindowGeom};
+use crate::dates::{self, someday, today};
 use crate::keystore;
-use crate::model::{Calendar, Task, UpdateType, builtin_color};
+use crate::model::{Calendar, Task, UpdateType, builtin_color, contrast_text, parse_hex};
+use crate::tweek_local::LocalTweek;
+
+/// "Move uncompleted tasks" looks this many days back.
+const CARRY_DAYS: u64 = 7;
+/// The past week is refetched at most this often (it rarely changes).
+const CARRY_TTL: i64 = 60 * 60;
 use crate::worker::{self, Cmd, Ev, WriteCtx, WriteKind};
 use crate::{NoteWindow, TaskRow, Theme};
 
@@ -83,7 +89,10 @@ struct Note {
     id: u32,
     ui: NoteWindow,
     frame: Option<WindowFrame<NoteWindow>>,
+    /// The day shown, or `someday()` while showing a someday list.
     day: NaiveDate,
+    /// Which someday list (index into the calendar's lists) the note shows or last showed.
+    list: usize,
     detail: Option<Detail>,
 }
 
@@ -109,6 +118,12 @@ pub struct App {
     last_focus_refresh: Option<Instant>,
     last_today: NaiveDate,
     next_tmp: u64,
+    /// Settings read from the Tweek desktop app (`None` = not installed / nothing found).
+    local: Option<LocalTweek>,
+    local_reading: bool,
+    last_local_read: Option<Instant>,
+    carry_in_flight: bool,
+    colors_loaded: bool,
     poll_timer: Timer,
     tick_timer: Timer,
     refetch_timer: Timer,
@@ -123,6 +138,7 @@ pub fn start(tx: worker::Sender) {
         let _ = tx.send(Cmd::SetKey(Some(k.clone())));
     }
     let calendar = cfg.calendar_id.clone().or_else(|| cache.default_calendar.clone());
+    let calendars = cache.calendars.clone();
     let app = App {
         hidden: false,
         cfg,
@@ -131,7 +147,7 @@ pub fn start(tx: worker::Sender) {
         tz: dates::local_timezone(),
         has_key: key.is_some(),
         show_key_prompt: false,
-        calendars: Vec::new(),
+        calendars,
         calendar,
         notes: Vec::new(),
         next_note_id: 1,
@@ -143,6 +159,11 @@ pub fn start(tx: worker::Sender) {
         last_focus_refresh: None,
         last_today: today(),
         next_tmp: 1,
+        local: None,
+        local_reading: false,
+        last_local_read: None,
+        carry_in_flight: false,
+        colors_loaded: false,
         poll_timer: Timer::default(),
         tick_timer: Timer::default(),
         refetch_timer: Timer::default(),
@@ -162,8 +183,24 @@ pub fn start(tx: worker::Sender) {
         a.tick_timer.start(TimerMode::Repeated, Duration::from_secs(30), || {
             with_app(|a| a.tick());
         });
+        a.refresh_local(true);
+        // calendars carry the someday lists and names: refresh them once per launch
+        if a.has_key && a.calendar.is_some() {
+            a.send(Cmd::Calendars);
+        }
         a.kick_off(Reason::Launch);
     });
+    // debug builds only: open a view at launch, for checking the UI without clicking
+    #[cfg(debug_assertions)]
+    match std::env::var("TWEEKNOTES_DEBUG_VIEW").as_deref() {
+        Ok("someday") => later(|a| {
+            if let Some(id) = a.notes.first().map(|n| n.id) {
+                a.toggle_someday(id);
+            }
+        }),
+        Ok("settings") => Timer::single_shot(Duration::ZERO, crate::settings::open),
+        _ => {}
+    }
 }
 
 pub fn shutdown() {
@@ -234,7 +271,7 @@ impl App {
             }
             EventResult::Propagate
         });
-        self.notes.push(Note { id, ui, frame, day: today(), detail: None });
+        self.notes.push(Note { id, ui, frame, day: today(), list: 0, detail: None });
         if let Some(n) = self.notes.last() {
             self.render(n);
         }
@@ -297,6 +334,7 @@ impl App {
         for d in self.visible_days() {
             self.ensure_day(d, reason);
         }
+        self.ensure_carry(reason);
     }
 
     fn ensure_day(&mut self, day: NaiveDate, reason: Reason) {
@@ -345,6 +383,8 @@ impl App {
         for d in self.visible_days() {
             self.ensure_day(d, Reason::Poll);
         }
+        self.ensure_carry(Reason::Poll);
+        self.refresh_local(false);
     }
 
     fn tick(&mut self) {
@@ -368,6 +408,7 @@ impl App {
         if let Some(day) = self.note(id).map(|n| n.day) {
             self.ensure_day(day, Reason::Focus);
         }
+        self.refresh_local(false);
     }
 
     /// Tray "Refresh now": clears a 401/429 pause and refetches everything shown.
@@ -379,8 +420,144 @@ impl App {
         if self.calendar.is_none() || self.calendars.is_empty() {
             self.send(Cmd::Calendars);
         }
+        self.colors_loaded = false;
+        self.load_colors();
+        self.refresh_local(true);
         self.kick_off(Reason::Manual);
         self.render_all();
+    }
+
+    // ---- Tweek settings, past-week carry-over, colors ------------------------------
+
+    /// Re-read the Tweek app's settings on a background thread (at most every 30 s
+    /// unless `force`). Cheap: a few MB of local files, no API calls.
+    fn refresh_local(&mut self, force: bool) {
+        if self.local_reading || (!force && self.last_local_read.is_some_and(|t| t.elapsed() < Duration::from_secs(30))) {
+            return;
+        }
+        self.local_reading = true;
+        self.last_local_read = Some(Instant::now());
+        let mut ids: Vec<String> = self.calendars.iter().map(|c| c.id.clone()).collect();
+        ids.extend(self.calendar.clone());
+        ids.extend(self.cache.default_calendar.clone());
+        ids.sort();
+        ids.dedup();
+        std::thread::spawn(move || {
+            let found = crate::tweek_local::read(&ids);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|a| a.local_loaded(found));
+            });
+        });
+    }
+
+    fn local_loaded(&mut self, found: Option<LocalTweek>) {
+        self.local_reading = false;
+        if found == self.local {
+            return;
+        }
+        self.local = found;
+        self.render_all();
+        crate::settings::prefs_changed(self);
+        self.ensure_carry(Reason::Navigate);
+    }
+
+    /// The task options in effect, and whether they come from the Tweek app.
+    pub fn task_prefs(&self) -> (TaskPrefs, bool) {
+        let found = self
+            .calendar
+            .as_ref()
+            .and_then(|c| self.local.as_ref()?.calendars.get(c))
+            .filter(|p| p.any());
+        match found {
+            Some(p) => (
+                TaskPrefs {
+                    move_uncompleted: p.move_uncompleted.unwrap_or(false),
+                    move_recurring: p.move_recurring.unwrap_or(false),
+                    sort_timed: p.sort_timed.unwrap_or(false),
+                    sort_completed: p.sort_completed.unwrap_or(false),
+                    hide_completed: p.hide_completed.unwrap_or(false),
+                },
+                true,
+            ),
+            None => (self.cfg.task_prefs, false),
+        }
+    }
+
+    fn week_starts_on(&self) -> u32 {
+        self.local.as_ref().and_then(|l| l.week_starts_on).unwrap_or(1)
+    }
+
+    fn date_format(&self) -> String {
+        self.local.as_ref().and_then(|l| l.date_format.clone()).unwrap_or_else(|| "DD-MM-YYYY".into())
+    }
+
+    fn carry_days(&self) -> Vec<NaiveDate> {
+        let t = today();
+        (1..=CARRY_DAYS).rev().filter_map(|n| t.checked_sub_days(Days::new(n))).collect()
+    }
+
+    /// With "move uncompleted tasks" on and a note on today, keep the past week cached.
+    fn ensure_carry(&mut self, reason: Reason) {
+        if !self.task_prefs().0.move_uncompleted
+            || !self.has_key
+            || self.carry_in_flight
+            || (self.paused && reason != Reason::Manual)
+            || !self.notes.iter().any(|n| n.day == today())
+        {
+            return;
+        }
+        let Some(cal) = self.calendar.clone() else { return };
+        let days = self.carry_days();
+        let ttl = if reason == Reason::Manual { 0 } else { CARRY_TTL };
+        let now = now_secs();
+        if ttl > 0 && days.iter().all(|d| self.cache.is_fresh(&cal, *d, now, ttl)) {
+            return;
+        }
+        let (Some(&from), Some(&to)) = (days.first(), days.last()) else { return };
+        self.carry_in_flight = true;
+        self.send(Cmd::FetchRange { calendar: cal, from, to, timezone: self.tz.clone() });
+    }
+
+    fn load_colors(&mut self) {
+        if self.colors_loaded || !self.has_key {
+            return;
+        }
+        if let Some(cal) = self.calendar.clone() {
+            self.colors_loaded = true;
+            self.send(Cmd::Colors { calendar: cal });
+        }
+    }
+
+    /// Fill and text color of a task's color id: built-in palette or custom colors.
+    fn task_colors(&self, id: &str) -> Option<(u32, u32)> {
+        if let Some(fill) = builtin_color(id) {
+            return Some((fill, contrast_text(fill)));
+        }
+        let custom = self.calendar.as_ref().and_then(|c| self.cache.custom_colors.get(c))?;
+        let c = custom.iter().find(|c| c.id == id)?;
+        let fill = parse_hex(&c.background_color)?;
+        Some((fill, parse_hex(&c.color).unwrap_or_else(|| contrast_text(fill))))
+    }
+
+    fn someday_lists(&self) -> Vec<(String, String)> {
+        let cal = self.calendar.as_ref();
+        self.calendars
+            .iter()
+            .find(|c| Some(&c.id) == cal)
+            .map(|c| c.lists.iter().map(|l| (l.id.clone(), l.name.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    fn toggle_someday(&mut self, id: u32) {
+        let Some(n) = self.note_mut(id) else { return };
+        if n.day == someday() {
+            self.go_today(id);
+            return;
+        }
+        n.day = someday();
+        n.detail = None;
+        self.render_note(id);
+        self.ensure_day(someday(), Reason::Navigate);
     }
 
     // ---- worker events -------------------------------------------------------------
@@ -399,10 +576,17 @@ impl App {
                     .or(default);
                 let changed = chosen != self.calendar;
                 self.calendar = chosen;
+                self.cache.calendars = cals.clone();
                 self.calendars = cals;
                 self.clear_auth_banner();
                 self.save_cache();
                 crate::settings::calendars_loaded(self);
+                crate::settings::reads_changed(self);
+                if changed {
+                    self.colors_loaded = false;
+                }
+                self.load_colors();
+                self.refresh_local(true);
                 self.kick_off(if changed { Reason::Manual } else { Reason::Launch });
                 self.render_all();
             }
@@ -430,6 +614,46 @@ impl App {
                 }
                 self.render_day(date);
             }
+            Ev::Range { calendar, from, to, result } => {
+                self.carry_in_flight = false;
+                match result {
+                    Ok(tasks) => {
+                        self.cache.add_reads(today(), tasks.len() as u64);
+                        let mut by_day: HashMap<NaiveDate, Vec<Task>> = HashMap::new();
+                        for t in tasks {
+                            if let Some(d) = t.date.as_deref().and_then(dates::parse_ymd) {
+                                by_day.entry(d).or_default().push(t);
+                            }
+                        }
+                        let mut d = from;
+                        while d <= to {
+                            let mut fresh = by_day.remove(&d).unwrap_or_default();
+                            if let Some(old) = self.cache.get(&calendar, d) {
+                                crate::cache::keep_order(&old.tasks, &mut fresh);
+                                fresh.extend(old.tasks.iter().filter(|t| t.id.starts_with("tmp-")).cloned());
+                            }
+                            self.cache.put(&calendar, d, fresh, now_secs());
+                            let Some(next) = d.succ_opt() else { break };
+                            d = next;
+                        }
+                        self.save_cache();
+                        crate::settings::reads_changed(self);
+                    }
+                    Err(e) => self.api_error(e),
+                }
+                self.render_day(today());
+            }
+            Ev::Colors { calendar, result } => match result {
+                Ok(colors) => {
+                    self.cache.add_reads(today(), colors.len() as u64);
+                    self.cache.custom_colors.insert(calendar, colors);
+                    self.save_cache();
+                    crate::settings::reads_changed(self);
+                    self.render_all();
+                }
+                // custom colors are a nicety: keep cached ones, no banner
+                Err(_) => {}
+            },
             Ev::Patched { ctx, result } => self.on_patched(ctx, result),
             Ev::Created { calendar, date, tmp_id, result } => {
                 match result {
@@ -553,7 +777,16 @@ impl App {
     // ---- user actions --------------------------------------------------------------
 
     fn shift_day(&mut self, id: u32, delta: i64) {
+        let lists = self.someday_lists().len();
         let Some(n) = self.note_mut(id) else { return };
+        if n.day == someday() {
+            // arrows page through the someday lists
+            if lists > 0 {
+                n.list = (n.list as i64 + delta).rem_euclid(lists as i64) as usize;
+            }
+            self.render_note(id);
+            return;
+        }
         n.day = if delta >= 0 {
             n.day.checked_add_days(Days::new(delta as u64)).unwrap_or(n.day)
         } else {
@@ -562,6 +795,9 @@ impl App {
         let day = n.day;
         self.render_note(id);
         self.ensure_day(day, Reason::Navigate);
+        if day == today() {
+            self.ensure_carry(Reason::Navigate);
+        }
     }
 
     fn go_today(&mut self, id: u32) {
@@ -569,6 +805,23 @@ impl App {
         n.day = today();
         self.render_note(id);
         self.ensure_day(today(), Reason::Navigate);
+        self.ensure_carry(Reason::Navigate);
+    }
+
+    /// A task shown in a note, with the cache day it lives in: the note's own day, or
+    /// (on today, with "move uncompleted tasks") one of the past days it was carried from.
+    fn find_for_note(&self, note_day: NaiveDate, id: &str) -> Option<(Task, NaiveDate)> {
+        if let Some(t) = self.find_task(note_day, id) {
+            return Some((t, note_day));
+        }
+        if note_day == today() {
+            for d in self.carry_days() {
+                if let Some(t) = self.find_task(d, id) {
+                    return Some((t, d));
+                }
+            }
+        }
+        None
     }
 
     fn find_task(&self, day: NaiveDate, id: &str) -> Option<Task> {
@@ -581,8 +834,8 @@ impl App {
     }
 
     fn toggle_task(&mut self, note_id: u32, task_id: &str) {
-        let (Some(day), Some(cal)) = (self.note(note_id).map(|n| n.day), self.calendar.clone()) else { return };
-        let Some(task) = self.find_task(day, task_id) else { return };
+        let (Some(note_day), Some(cal)) = (self.note(note_id).map(|n| n.day), self.calendar.clone()) else { return };
+        let Some((task, day)) = self.find_for_note(note_day, task_id) else { return };
         if task.id.starts_with("tmp-") {
             return;
         }
@@ -598,7 +851,7 @@ impl App {
             update_type,
             ctx: WriteCtx { calendar: cal, date: day, task_id: task.id, kind: WriteKind::Done { new } },
         });
-        self.render_day(day);
+        self.render_all();
     }
 
     fn add_task(&mut self, note_id: u32, text: &str) {
@@ -610,15 +863,31 @@ impl App {
             self.set_banner(BannerKind::Info, "Still connecting to Tweek. Try again in a moment.");
             return;
         };
+        let place = if day == someday() {
+            let lists = self.someday_lists();
+            let idx = self.note(note_id).map(|n| n.list).unwrap_or(0);
+            let Some((list_id, _)) = lists.get(idx.min(lists.len().saturating_sub(1))).cloned() else {
+                self.set_banner(BannerKind::Info, "This calendar has no someday lists.");
+                return;
+            };
+            api::Placement::List(list_id)
+        } else {
+            api::Placement::Day(day)
+        };
         let tmp_id = format!("tmp-{}", self.next_tmp);
         self.next_tmp += 1;
+        let (date, list_id) = match &place {
+            api::Placement::Day(d) => (Some(dates::ymd(*d)), None),
+            api::Placement::List(l) => (None, Some(l.clone())),
+        };
         self.cache.get_mut(&cal, day).tasks.push(Task {
             id: tmp_id.clone(),
             text: text.to_string(),
-            date: Some(dates::ymd(day)),
+            date,
+            list_id,
             ..Default::default()
         });
-        self.send(Cmd::Create { calendar: cal, text: text.to_string(), date: day, tmp_id });
+        self.send(Cmd::Create { calendar: cal, text: text.to_string(), date: day, place, tmp_id });
         self.render_day(day);
     }
 
@@ -673,15 +942,23 @@ impl App {
     /// per-task link; `tweek://widget/open?date=` (its widget link) opens that day's week.
     /// Without the desktop app, fall back to the in-widget editor.
     fn open_task(&mut self, note_id: u32, task_id: &str) {
-        let Some(day) = self.note(note_id).map(|n| n.day) else { return };
+        let Some(mut day) = self.note(note_id).map(|n| n.day) else { return };
+        if day == someday() {
+            day = today(); // Tweek shows the someday lists under every week
+        }
         if !open_tweek_at(day) {
             self.edit_task(note_id, task_id);
         }
     }
 
     fn edit_task(&mut self, note_id: u32, task_id: &str) {
-        let Some(day) = self.note(note_id).map(|n| n.day) else { return };
-        let Some(task) = self.find_task(day, task_id) else { return };
+        let Some(note_day) = self.note(note_id).map(|n| n.day) else { return };
+        if note_day == someday() {
+            // the editor works with dates; edit someday tasks in Tweek
+            open_tweek_at(today());
+            return;
+        }
+        let Some((task, day)) = self.find_for_note(note_day, task_id) else { return };
         if task.id.starts_with("tmp-") {
             return;
         }
@@ -826,25 +1103,76 @@ impl App {
         }
     }
 
-    fn rows_for(&self, day: NaiveDate) -> Vec<TaskRow> {
-        let Some(entry) = self.calendar.as_ref().and_then(|c| self.cache.get(c, day)) else {
-            return Vec::new();
-        };
-        let ymd = dates::ymd(day);
-        entry
-            .tasks
-            .iter()
-            .filter(|t| !t.is_deleted() && t.date.as_deref().is_none_or(|d| d == ymd))
+    /// The rows a note shows, following Tweek's task options: past unfinished tasks
+    /// carried to today, timed tasks sorted, done tasks sorted down or hidden.
+    fn rows_for(&self, n: &Note) -> Vec<TaskRow> {
+        let Some(cal) = self.calendar.as_ref() else { return Vec::new() };
+        let (prefs, _) = self.task_prefs();
+        let day = n.day;
+        let mut tasks: Vec<&Task> = Vec::new();
+
+        if day == someday() {
+            let lists = self.someday_lists();
+            let list_id = lists.get(n.list.min(lists.len().saturating_sub(1))).map(|l| l.0.clone());
+            if let Some(entry) = self.cache.get(cal, day) {
+                tasks.extend(
+                    entry.tasks.iter().filter(|t| !t.is_deleted() && list_id.is_some() && t.list_id == list_id),
+                );
+            }
+        } else {
+            if prefs.move_uncompleted && day == today() {
+                for d in self.carry_days() {
+                    let ymd = dates::ymd(d);
+                    if let Some(entry) = self.cache.get(cal, d) {
+                        tasks.extend(entry.tasks.iter().filter(|t| {
+                            !t.is_deleted()
+                                && t.date.as_deref() == Some(ymd.as_str())
+                                && !t.id.starts_with("tmp-")
+                                && (prefs.move_recurring || !t.is_recurring())
+                                // a task ticked here stays until the next refresh, like in Tweek
+                                && (!t.done || self.pending_done.contains_key(&t.id))
+                        }));
+                    }
+                }
+            }
+            let ymd = dates::ymd(day);
+            if let Some(entry) = self.cache.get(cal, day) {
+                tasks.extend(
+                    entry.tasks.iter().filter(|t| !t.is_deleted() && t.date.as_deref().is_none_or(|d| d == ymd)),
+                );
+            }
+        }
+
+        if prefs.sort_timed {
+            // stable: timed tasks first, by time; untimed keep their order
+            tasks.sort_by(|a, b| match (&a.iso_date, &b.iso_date) {
+                (Some(x), Some(y)) => x.cmp(y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+        if prefs.sort_completed {
+            tasks.sort_by_key(|t| self.effective_done(t));
+        }
+        if prefs.hide_completed {
+            tasks.retain(|t| !self.effective_done(t));
+        }
+
+        tasks
+            .into_iter()
             .map(|t| {
-                let color = t.color.as_deref().and_then(builtin_color);
+                let colors = t.color.as_deref().and_then(|c| self.task_colors(c));
+                let (fill, text) = colors.unwrap_or((0, 0));
                 TaskRow {
                     id: t.id.clone().into(),
                     text: t.text.clone().into(),
                     done: self.effective_done(t),
                     has_note: t.has_note(),
                     pending: t.id.starts_with("tmp-"),
-                    has_color: color.is_some(),
-                    color: Color::from_argb_encoded(0xFF00_0000 | color.unwrap_or(0)),
+                    has_color: colors.is_some(),
+                    color: Color::from_argb_encoded(0xFF00_0000 | fill),
+                    text_color: Color::from_argb_encoded(0xFF00_0000 | text),
                 }
             })
             .collect()
@@ -852,13 +1180,26 @@ impl App {
 
     fn render(&self, n: &Note) {
         let ui = &n.ui;
-        let (date, weekday) = dates::header_labels(n.day);
-        ui.set_date_label(date.into());
-        ui.set_weekday_label(weekday.into());
-        ui.set_is_today(n.day == today());
+        if n.day == someday() {
+            let lists = self.someday_lists();
+            let name = lists
+                .get(n.list.min(lists.len().saturating_sub(1)))
+                .map(|l| l.1.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "someday".into());
+            ui.set_date_label(name.into());
+            ui.set_weekday_label("".into());
+            ui.set_is_today(false);
+        } else {
+            let (date, weekday) = dates::header_labels(n.day);
+            ui.set_date_label(date.into());
+            ui.set_weekday_label(weekday.into());
+            ui.set_is_today(n.day == today());
+        }
+        ui.set_in_someday(n.day == someday());
         ui.set_needs_key(!self.has_key || self.show_key_prompt);
         ui.set_banner_text(self.banner.as_ref().map(|b| b.text.clone()).unwrap_or_default().into());
-        ui.set_tasks(ModelRc::new(VecModel::from(self.rows_for(n.day))));
+        ui.set_tasks(ModelRc::new(VecModel::from(self.rows_for(n))));
 
         let cached = self.calendar.as_ref().and_then(|c| self.cache.get(c, n.day));
         let loading = self.calendar.as_ref().is_some_and(|c| self.in_flight.contains(&(c.clone(), n.day)));
@@ -871,9 +1212,12 @@ impl App {
 
         ui.set_detail_open(n.detail.is_some());
         if let Some(d) = &n.detail {
-            let (dl, wl) = dates::header_labels(d.new_day);
-            ui.set_detail_date_label(dl.into());
-            ui.set_detail_weekday_label(wl.into());
+            // the editor shows the date the way Tweek's profile formats it, plus the week
+            let (_, wl) = dates::header_labels(d.new_day);
+            ui.set_detail_date_label(dates::format_date(d.new_day, &self.date_format()).into());
+            ui.set_detail_weekday_label(
+                format!("{wl} · w{}", dates::week_number(d.new_day, self.week_starts_on())).into(),
+            );
         }
     }
 
@@ -910,6 +1254,7 @@ impl App {
         let theme_changed = new.theme != self.cfg.theme;
         let refresh_changed = new.refresh_minutes != self.cfg.refresh_minutes;
         let cal_changed = new.calendar_id != self.cfg.calendar_id;
+        let prefs_changed = new.task_prefs != self.cfg.task_prefs;
         new.notes = self.cfg.notes.clone();
         self.cfg = new;
         self.save_config();
@@ -922,6 +1267,10 @@ impl App {
         }
         if refresh_changed {
             self.restart_poll_timer();
+        }
+        if prefs_changed {
+            self.render_all();
+            self.ensure_carry(Reason::Navigate);
         }
         if cal_changed {
             self.calendar = self.cfg.calendar_id.clone().or_else(|| self.cache.default_calendar.clone());
@@ -1022,6 +1371,9 @@ fn wire_note(ui: &NoteWindow, id: u32) {
         with_app(|a| a.open_task(id, &task));
     });
     ui.on_open_settings(|| crate::settings::open());
+    ui.on_toggle_someday(move || {
+        with_app(|a| a.toggle_someday(id));
+    });
     ui.on_edit_task(move |task| {
         with_app(|a| a.edit_task(id, &task));
     });

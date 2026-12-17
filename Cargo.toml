@@ -13,6 +13,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 slint = { version = "1.19", features = ["backend-winit", "unstable-winit-030"] }
 slint_borderless_windows = { git = "https://github.com/Drew-Chase/slint_borderless_windows.git" }
+snap = "1.1.2"
 tokio = { version = "1.54.2", features = ["rt", "sync", "time"] }
 toml = "1.2.3"
 tray-icon = "0.28.0"

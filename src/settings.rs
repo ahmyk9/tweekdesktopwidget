@@ -49,6 +49,22 @@ pub fn open() {
     with_app(|a| {
         calendars_loaded(a);
         reads_changed(a);
+        prefs_changed(a);
+    });
+}
+
+/// Show the task options in effect (and whether they follow the Tweek app).
+pub fn prefs_changed(app: &App) {
+    SETTINGS.with(|s| {
+        if let Some(o) = s.borrow().as_ref() {
+            let (p, synced) = app.task_prefs();
+            o.ui.set_prefs_synced(synced);
+            o.ui.set_move_uncompleted(p.move_uncompleted);
+            o.ui.set_move_recurring(p.move_recurring);
+            o.ui.set_sort_timed(p.sort_timed);
+            o.ui.set_sort_completed(p.sort_completed);
+            o.ui.set_hide_completed(p.hide_completed);
+        }
     });
 }
 
@@ -86,10 +102,17 @@ fn wire(ui: &SettingsWindow) {
                     o.ui.get_refresh_minutes(),
                     o.ui.get_dark(),
                     o.ui.get_launch_at_startup(),
+                    (!o.ui.get_prefs_synced()).then(|| crate::config::TaskPrefs {
+                        move_uncompleted: o.ui.get_move_uncompleted(),
+                        move_recurring: o.ui.get_move_recurring(),
+                        sort_timed: o.ui.get_sort_timed(),
+                        sort_completed: o.ui.get_sort_completed(),
+                        hide_completed: o.ui.get_hide_completed(),
+                    }),
                 )
             })
         });
-        let Some((calendar_id, refresh, dark, startup)) = values else { return };
+        let Some((calendar_id, refresh, dark, startup, prefs)) = values else { return };
         if startup != crate::autostart::is_enabled() {
             if let Err(e) = crate::autostart::set_enabled(startup) {
                 eprintln!("tweekwidget: autostart: {e}");
@@ -101,6 +124,9 @@ fn wire(ui: &SettingsWindow) {
             cfg.refresh_minutes = refresh.clamp(5, 60) as u32;
             cfg.theme = if dark { ThemeMode::Dark } else { ThemeMode::Light };
             cfg.launch_at_startup = startup;
+            if let Some(p) = prefs {
+                cfg.task_prefs = p;
+            }
             a.apply_settings(cfg);
         });
         crate::tray::refresh_labels();

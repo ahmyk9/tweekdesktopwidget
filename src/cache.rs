@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::dates::ymd;
-use crate::model::Task;
+use crate::model::{Calendar, CustomColor, Task};
 
 /// Navigating to a day fetched this recently doesn't refetch it.
 pub const FRESH_SECS: i64 = 5 * 60;
@@ -35,6 +35,10 @@ pub struct Cache {
     pub reads: ReadCounter,
     /// The account's default calendar, so launch doesn't need `GET /calendars`.
     pub default_calendar: Option<String>,
+    /// Custom colors per calendar, from `GET /custom-colors`.
+    pub custom_colors: BTreeMap<String, Vec<CustomColor>>,
+    /// Last `GET /calendars` result (names and someday lists), shown before it refreshes.
+    pub calendars: Vec<Calendar>,
 }
 
 fn key(calendar: &str, date: NaiveDate) -> String {
@@ -95,7 +99,7 @@ impl Cache {
         self.days.retain(|k, _| {
             k.rsplit_once('|')
                 .and_then(|(_, d)| crate::dates::parse_ymd(d))
-                .is_some_and(|d| (d - today).num_days().abs() <= KEEP_DAYS)
+                .is_some_and(|d| d == crate::dates::someday() || (d - today).num_days().abs() <= KEEP_DAYS)
         });
     }
 }
@@ -172,8 +176,9 @@ mod tests {
         let today = d("2026-12-17");
         c.put("cal", today, vec![task("a")], 1);
         c.put("cal", d("2026-01-01"), vec![task("b")], 1);
+        c.put("cal", crate::dates::someday(), vec![task("s")], 1);
         c.prune(today);
-        assert_eq!(c.days.len(), 1);
+        assert_eq!(c.days.len(), 2);
         let dir = std::env::temp_dir().join(format!("tweekwidget-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cache.json");

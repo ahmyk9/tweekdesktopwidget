@@ -90,6 +90,38 @@ pub struct Calendar {
     pub lists: Vec<SomedayList>,
 }
 
+/// A custom color: `color` is the text color, `background_color` the fill (both hex).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomColor {
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub color: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub background_color: String,
+}
+
+/// `GET /custom-colors` response: a bare array or `{ data: [...] }`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ColorsResponse {
+    Bare(Vec<CustomColor>),
+    Wrapped { data: Vec<CustomColor> },
+}
+
+/// Parse "#RRGGBB" / "RRGGBB" into 0xRRGGBB.
+pub fn parse_hex(s: &str) -> Option<u32> {
+    let h = s.trim().trim_start_matches('#');
+    (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten()
+}
+
+/// Black or white text, whichever reads better on `fill`.
+pub fn contrast_text(fill: u32) -> u32 {
+    let (r, g, b) = ((fill >> 16) & 0xff, (fill >> 8) & 0xff, fill & 0xff);
+    let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    if lum > 150.0 { 0x000000 } else { 0xFFFFFF }
+}
+
 /// `GET /tasks` response.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

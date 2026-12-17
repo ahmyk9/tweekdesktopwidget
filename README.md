@@ -34,11 +34,24 @@ The key is saved in Windows Credential Manager on your PC and is only ever sent 
 | Click a task | Open it in the Tweek desktop app |
 | Right-click a task | Edit, move or delete it in the note |
 | **+ add task** | Add a task to the shown day |
-| ‹ › arrows | Go to the previous or next day |
+| ‹ › arrows | Go to the previous or next day (or someday list) |
+| **someday lists ›** | Show your someday lists |
 | Click the date | Jump back to today |
 | ⚙ gear | Change the API key, theme, refresh interval and launch at startup |
 | Drag the header / edges | Move or resize the note |
 | Tray icon | Show/hide notes, add a note (up to 3), refresh, quit |
+
+## Follows your Tweek settings
+
+If the Tweek desktop app is installed, the widget follows its settings automatically:
+
+- **Move uncompleted tasks** (and **Include recurring tasks**): unfinished tasks from the past week show on today. The widget only displays them there; Tweek moves them itself.
+- **Sort timed tasks**, **Sort completed tasks** and **Hide completed tasks**.
+- Your **date format** and **first day of the week**, used in the task editor.
+- Your task **colors**, including custom ones, drawn as pills like in Tweek.
+- Your **someday lists**: click **someday lists ›** at the bottom of a note, and use the arrows to flip between lists.
+
+Tweek's public API doesn't share these settings, so the widget reads them from the Tweek app's local data on your PC. It only reads, picks out just those settings, and nothing leaves your computer. Without the Tweek app, set them yourself under ⚙.
 
 ## FAQ
 
@@ -71,6 +84,7 @@ You need Rust 1.85+ with the MSVC toolchain. [Inno Setup 6](https://jrsoftware.o
 | `src/worker.rs` | background network thread |
 | `src/app.rs` | note windows, caching, refresh logic |
 | `src/tray.rs`, `src/settings.rs` | tray icon and settings window |
+| `src/tweek_local.rs` | read-only reader for the Tweek app's settings |
 | `ui/` | Slint UI files |
 | `installer/` | Inno Setup script |
 

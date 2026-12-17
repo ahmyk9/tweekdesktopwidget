@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use crate::dates::{Window, ymd};
 use crate::model::{
-    Calendar, CalendarsResponse, CreatedResponse, Task, TaskPage, UPDATE_TYPE_FIELDS, UpdateType,
+    Calendar, CalendarsResponse, ColorsResponse, CreatedResponse, CustomColor, Task, TaskPage, UPDATE_TYPE_FIELDS,
+    UpdateType,
 };
 
 pub const BASE_URL: &str = "https://tweek.so/api/v1";
@@ -114,6 +115,19 @@ impl Client {
         url
     }
 
+    /// Every task in the calendar's someday lists.
+    pub fn someday_url(&self, calendar_id: &str) -> Url {
+        let mut url = self.url(&["tasks"]);
+        url.query_pairs_mut().append_pair("calendarId", calendar_id).append_pair("someday", "true");
+        url
+    }
+
+    pub fn colors_url(&self, calendar_id: &str) -> Url {
+        let mut url = self.url(&["custom-colors"]);
+        url.query_pairs_mut().append_pair("calendarId", calendar_id);
+        url
+    }
+
     pub fn task_url(&self, id: &str, update_type: Option<UpdateType>) -> Url {
         let mut url = self.url(&["tasks", id]);
         if let Some(t) = update_type {
@@ -144,8 +158,21 @@ impl Client {
         parse_tasks(&body)
     }
 
-    pub async fn create_task(&self, calendar_id: &str, text: &str, date: NaiveDate) -> Result<String> {
-        let body = create_body(calendar_id, text, date);
+    pub async fn someday_tasks(&self, calendar_id: &str) -> Result<Vec<Task>> {
+        let body = self.send(Method::GET, self.someday_url(calendar_id), None).await?;
+        parse_tasks(&body)
+    }
+
+    pub async fn custom_colors(&self, calendar_id: &str) -> Result<Vec<CustomColor>> {
+        let body = self.send(Method::GET, self.colors_url(calendar_id), None).await?;
+        match serde_json::from_str::<ColorsResponse>(&body) {
+            Ok(ColorsResponse::Bare(v) | ColorsResponse::Wrapped { data: v }) => Ok(v),
+            Err(e) => Err(ApiError::Decode(e.to_string())),
+        }
+    }
+
+    pub async fn create_task(&self, calendar_id: &str, text: &str, place: &Placement) -> Result<String> {
+        let body = create_body(calendar_id, text, place);
         let resp = self.send(Method::POST, self.url(&["tasks"]), Some(&body)).await?;
         serde_json::from_str::<CreatedResponse>(&resp)
             .map(|c| c.id)
@@ -177,8 +204,18 @@ pub fn parse_calendars(body: &str) -> Result<Vec<Calendar>> {
         .map_err(|e| ApiError::Decode(e.to_string()))
 }
 
-pub fn create_body(calendar_id: &str, text: &str, date: NaiveDate) -> Value {
-    json!({ "calendarId": calendar_id, "text": text, "done": false, "date": ymd(date) })
+/// Where a new task goes: a day, or a someday list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Placement {
+    Day(NaiveDate),
+    List(String),
+}
+
+pub fn create_body(calendar_id: &str, text: &str, place: &Placement) -> Value {
+    match place {
+        Placement::Day(date) => json!({ "calendarId": calendar_id, "text": text, "done": false, "date": ymd(*date) }),
+        Placement::List(id) => json!({ "calendarId": calendar_id, "text": text, "done": false, "listId": id }),
+    }
 }
 
 /// PATCH bodies must be objects with at least one field; with `updateType` set only some
@@ -295,8 +332,10 @@ mod tests {
 
     #[test]
     fn create_body_has_required_fields_only() {
-        let b = create_body("cal", "Buy milk", d("2026-07-10"));
+        let b = create_body("cal", "Buy milk", &Placement::Day(d("2026-07-10")));
         assert_eq!(b, json!({"calendarId": "cal", "text": "Buy milk", "done": false, "date": "2026-07-10"}));
+        let b = create_body("cal", "Read", &Placement::List("L1".into()));
+        assert_eq!(b, json!({"calendarId": "cal", "text": "Read", "done": false, "listId": "L1"}));
     }
 
     #[test]

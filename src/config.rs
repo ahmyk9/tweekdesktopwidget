@@ -27,6 +27,22 @@ pub struct WindowGeom {
     pub height: f32,
 }
 
+/// Tweek's per-calendar task options. Followed from the Tweek app when it's installed
+/// (see `tweek_local`); these are the widget's own values for when it isn't.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TaskPrefs {
+    /// Show unfinished tasks from the past week on today (display only).
+    pub move_uncompleted: bool,
+    /// Include recurring tasks in that.
+    pub move_recurring: bool,
+    /// Timed tasks first, in time order.
+    pub sort_timed: bool,
+    /// Done tasks sink to the bottom.
+    pub sort_completed: bool,
+    pub hide_completed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -37,6 +53,7 @@ pub struct Config {
     pub launch_at_startup: bool,
     pub notes: Vec<WindowGeom>,
     pub hidden: bool,
+    pub task_prefs: TaskPrefs,
 }
 
 impl Default for Config {
@@ -48,6 +65,7 @@ impl Default for Config {
             launch_at_startup: false,
             notes: Vec::new(),
             hidden: false,
+            task_prefs: TaskPrefs::default(),
         }
     }
 }

@@ -10,6 +10,7 @@ mod keystore;
 mod model;
 mod settings;
 mod tray;
+mod tweek_local;
 mod win32;
 mod worker;
 

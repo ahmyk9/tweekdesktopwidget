@@ -8,9 +8,9 @@ use chrono::NaiveDate;
 use serde_json::Value;
 use tokio::sync::{RwLock, mpsc};
 
-use crate::api::{ApiError, Client, Result};
+use crate::api::{ApiError, Client, Placement, Result};
 use crate::dates::Window;
-use crate::model::{Calendar, Task, UpdateType};
+use crate::model::{Calendar, CustomColor, Task, UpdateType};
 
 /// What a write was for, echoed back so the UI can confirm or revert it.
 #[derive(Debug, Clone)]
@@ -32,9 +32,14 @@ pub enum WriteKind {
 pub enum Cmd {
     SetKey(Option<String>),
     Calendars,
+    /// `date` = `dates::someday()` reads the someday lists instead of a day.
     FetchDay { calendar: String, date: NaiveDate, timezone: String },
+    /// Several days at once (the past week, for "move uncompleted tasks").
+    FetchRange { calendar: String, from: NaiveDate, to: NaiveDate, timezone: String },
+    Colors { calendar: String },
     Patch { id: String, changes: Value, update_type: Option<UpdateType>, ctx: WriteCtx },
-    Create { calendar: String, text: String, date: NaiveDate, tmp_id: String },
+    /// `date` is where the note shows it (a day, or `someday()` for a list).
+    Create { calendar: String, text: String, date: NaiveDate, place: Placement, tmp_id: String },
     Delete { id: String, update_type: Option<UpdateType>, ctx: WriteCtx },
 }
 
@@ -42,6 +47,8 @@ pub enum Cmd {
 pub enum Ev {
     Calendars(Result<Vec<Calendar>>),
     Day { calendar: String, date: NaiveDate, result: Result<Vec<Task>> },
+    Range { calendar: String, from: NaiveDate, to: NaiveDate, result: Result<Vec<Task>> },
+    Colors { calendar: String, result: Result<Vec<CustomColor>> },
     Patched { ctx: WriteCtx, result: Result<()> },
     Created { calendar: String, date: NaiveDate, tmp_id: String, result: Result<String> },
     Deleted { ctx: WriteCtx, result: Result<()> },
@@ -65,7 +72,7 @@ pub fn spawn(deliver: impl Fn(Ev) + Send + Sync + 'static) -> Sender {
                     match cmd {
                         Cmd::SetKey(key) => *client.write().await = key.map(Client::new),
                         // Reads run concurrently.
-                        Cmd::Calendars | Cmd::FetchDay { .. } => {
+                        Cmd::Calendars | Cmd::FetchDay { .. } | Cmd::FetchRange { .. } | Cmd::Colors { .. } => {
                             let (client, deliver) = (client.clone(), deliver.clone());
                             tokio::spawn(async move {
                                 let c = client.read().await.clone();
@@ -95,11 +102,27 @@ async fn run(client: Option<Client>, cmd: Cmd) -> Ev {
         }),
         Cmd::FetchDay { calendar, date, timezone } => {
             let result = match &client {
+                Some(c) if date == crate::dates::someday() => c.someday_tasks(&calendar).await,
                 Some(c) => c.tasks(&calendar, Window::day(date), &timezone).await,
                 None => Err(ApiError::NoKey),
             };
             Ev::Day { calendar, date, result }
         }
+        Cmd::FetchRange { calendar, from, to, timezone } => {
+            let result = match (&client, Window::new(from, to)) {
+                (Some(c), Ok(w)) => c.tasks(&calendar, w, &timezone).await,
+                (Some(_), Err(e)) => Err(ApiError::Invalid(e)),
+                (None, _) => Err(ApiError::NoKey),
+            };
+            Ev::Range { calendar, from, to, result }
+        }
+        Cmd::Colors { calendar } => Ev::Colors {
+            result: match &client {
+                Some(c) => c.custom_colors(&calendar).await,
+                None => Err(ApiError::NoKey),
+            },
+            calendar,
+        },
         Cmd::Patch { id, changes, update_type, ctx } => Ev::Patched {
             result: match &client {
                 Some(c) => c.patch_task(&id, &changes, update_type).await,
@@ -107,9 +130,9 @@ async fn run(client: Option<Client>, cmd: Cmd) -> Ev {
             },
             ctx,
         },
-        Cmd::Create { calendar, text, date, tmp_id } => {
+        Cmd::Create { calendar, text, date, place, tmp_id } => {
             let result = match &client {
-                Some(c) => c.create_task(&calendar, &text, date).await,
+                Some(c) => c.create_task(&calendar, &text, &place).await,
                 None => Err(ApiError::NoKey),
             };
             Ev::Created { calendar, date, tmp_id, result }
