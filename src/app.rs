@@ -1288,9 +1288,14 @@ impl App {
     /// Start Menu launch while running: first time, bring the notes above every app
     /// (showing them if hidden); next time, put them back as they were.
     pub fn toggle_raised(&mut self) {
-        match self.raised.take() {
+        // Go by what's on screen, not just our flag: if the notes aren't really on top
+        // any more (hidden, or another app got above them), this click raises them again.
+        let really_up = !self.hidden && self.notes.iter().any(|n| crate::win32::is_topmost(n.ui.window()));
+        let state = self.raised.take().filter(|_| really_up);
+        match state {
             Some(was_hidden) => {
                 for n in &self.notes {
+                    n.ui.set_on_top(false);
                     crate::win32::lower(n.ui.window());
                 }
                 if was_hidden {
@@ -1301,6 +1306,8 @@ impl App {
                 let was_hidden = self.hidden;
                 self.set_hidden(false);
                 for (i, n) in self.notes.iter().enumerate() {
+                    // Slint owns the window level, so set it there too or it resets it
+                    n.ui.set_on_top(true);
                     crate::win32::raise(n.ui.window(), i == 0);
                 }
                 self.raised = Some(was_hidden);
@@ -1314,6 +1321,9 @@ impl App {
         }
         if hidden {
             self.raised = None;
+            for n in &self.notes {
+                n.ui.set_on_top(false);
+            }
         }
         if hidden {
             self.save_geoms();

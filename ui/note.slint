@@ -571,7 +571,9 @@ component DetailPanel inherits Rectangle {
 
 export component NoteWindow inherits Window {
     no-frame: true;
-    always-on-top: false;
+    // set while a Start Menu launch pops the notes over every app
+    in property <bool> on-top;
+    always-on-top: root.on-top;
     title: "Tweek Notes";
     icon: @image-url("../assets/icon.png");
     background: Theme.bg;

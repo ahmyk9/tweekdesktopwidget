@@ -9,7 +9,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, GWL_EXSTYLE, GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
-    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
@@ -26,21 +26,22 @@ pub fn hwnd(window: &slint::Window) -> Option<HWND> {
 }
 
 /// Drop the taskbar button (and Alt+Tab entry) by making the window a tool window,
-/// then re-assert topmost so always-on-top survives the style change.
+/// keeping its place in the stacking order.
 pub fn make_tool_window(window: &slint::Window) -> bool {
     let Some(hwnd) = hwnd(window) else { return false };
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let new = (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+        // apply the style change without touching the stacking order (on-top is Slint's)
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_NOTOPMOST),
+            None,
             0,
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
     }
     true
@@ -139,6 +140,12 @@ fn set_z(window: &slint::Window, after: HWND, flags: windows::Win32::UI::Windows
             let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | flags);
         }
     }
+}
+
+/// True if the window is currently above all normal windows.
+pub fn is_topmost(window: &slint::Window) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
+    hwnd(window).is_some_and(|h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0)
 }
 
 /// Above every other app until `lower` is called.
