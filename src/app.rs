@@ -64,6 +64,8 @@ enum Reason {
     Poll,
     AfterWrite,
     Manual,
+    /// The Tweek app just saved a task change (its own edit or one synced from the cloud).
+    Live,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +126,8 @@ pub struct App {
     last_local_read: Option<Instant>,
     carry_in_flight: bool,
     colors_loaded: bool,
+    last_live: Option<Instant>,
+    live_timer: Timer,
     poll_timer: Timer,
     tick_timer: Timer,
     refetch_timer: Timer,
@@ -164,6 +168,8 @@ pub fn start(tx: worker::Sender) {
         last_local_read: None,
         carry_in_flight: false,
         colors_loaded: false,
+        last_live: None,
+        live_timer: Timer::default(),
         poll_timer: Timer::default(),
         tick_timer: Timer::default(),
         refetch_timer: Timer::default(),
@@ -346,6 +352,8 @@ impl App {
             Reason::Navigate => FRESH_SECS,
             Reason::Launch | Reason::Focus => 60,
             Reason::Poll | Reason::AfterWrite | Reason::Manual => 0,
+            // our own refetch right after a write already covers the echo of that write
+            Reason::Live => 4,
         };
         if ttl > 0 && self.cache.is_fresh(&cal, day, now_secs(), ttl) {
             return;
@@ -431,6 +439,27 @@ impl App {
 
     /// Re-read the Tweek app's settings on a background thread (at most every 30 s
     /// unless `force`). Cheap: a few MB of local files, no API calls.
+    /// The Tweek app saved a task change: refresh order and the shown days right away,
+    /// at most once every few seconds, so a burst of edits costs one fetch.
+    pub fn tweek_changed(&mut self) {
+        const GAP: Duration = Duration::from_secs(8);
+        let wait = self.last_live.map(|t| GAP.saturating_sub(t.elapsed())).unwrap_or_default();
+        if !wait.is_zero() {
+            self.live_timer.start(TimerMode::SingleShot, wait, || {
+                with_app(|a| a.tweek_changed());
+            });
+            return;
+        }
+        self.last_live = Some(Instant::now());
+        self.refresh_local(true);
+        if self.hidden {
+            return;
+        }
+        for d in self.visible_days() {
+            self.ensure_day(d, Reason::Live);
+        }
+    }
+
     fn refresh_local(&mut self, force: bool) {
         if self.local_reading || (!force && self.last_local_read.is_some_and(|t| t.elapsed() < Duration::from_secs(30))) {
             return;
@@ -1141,6 +1170,15 @@ impl App {
                     entry.tasks.iter().filter(|t| !t.is_deleted() && t.date.as_deref().is_none_or(|d| d == ymd)),
                 );
             }
+        }
+
+        // the order the Tweek app shows (read from its local data); unknown tasks go last
+        if let Some(order) = self.local.as_ref().map(|l| &l.order).filter(|o| !o.is_empty()) {
+            tasks.sort_by_key(|t| {
+                // a recurring occurrence "<taskId>_yyyyMMdd" sorts like its series
+                let base = t.id.split('_').next().unwrap_or(&t.id);
+                order.get(t.id.as_str()).or_else(|| order.get(base)).copied().unwrap_or((i64::MAX, i64::MAX))
+            });
         }
 
         if prefs.sort_timed {

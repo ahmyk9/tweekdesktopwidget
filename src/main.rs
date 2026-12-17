@@ -29,6 +29,12 @@ fn main() {
         let _ = slint::invoke_from_event_loop(move || app::handle_event(ev));
     });
     app::start(tx);
+    // edits in the Tweek app (or synced to it) show up here within seconds
+    tweek_local::watch(|| {
+        let _ = slint::invoke_from_event_loop(|| {
+            app::with_app(|a| a.tweek_changed());
+        });
+    });
     if let Err(e) = tray::install() {
         eprintln!("tweekwidget: tray icon failed: {e}");
     }

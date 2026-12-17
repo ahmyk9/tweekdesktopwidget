@@ -93,7 +93,9 @@ pub struct InstanceGuard(#[allow(dead_code)] HANDLE);
 /// `None` if another copy of the widget is already running.
 pub fn single_instance() -> Option<InstanceGuard> {
     unsafe {
-        let h = CreateMutexW(None, true, w!("Local\\TweekNotes.SingleInstance")).ok()?;
+        // dev builds get their own name, so they can run next to an installed copy
+        let name = if cfg!(debug_assertions) { w!("Local\\TweekNotes.Dev.SingleInstance") } else { w!("Local\\TweekNotes.SingleInstance") };
+        let h = CreateMutexW(None, true, name).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return None;
         }

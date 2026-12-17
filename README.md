@@ -46,18 +46,20 @@ The key is saved in Windows Credential Manager on your PC and is only ever sent 
 If the Tweek desktop app is installed, the widget follows its settings automatically:
 
 - **Move uncompleted tasks** (and **Include recurring tasks**): unfinished tasks from the past week show on today. The widget only displays them there; Tweek moves them itself.
+- Your **task order**: tasks appear in the same order as in Tweek.
+- **Live updates**: when a task changes in the Tweek app (or syncs to it from your phone), the widget refreshes within seconds.
 - **Sort timed tasks**, **Sort completed tasks** and **Hide completed tasks**.
 - Your **date format** and **first day of the week**, used in the task editor.
 - Your task **colors**, including custom ones, drawn as pills like in Tweek.
 - Your **someday lists**: click **someday lists ›** at the bottom of a note, and use the arrows to flip between lists.
 
-Tweek's public API doesn't share these settings, so the widget reads them from the Tweek app's local data on your PC. It only reads, picks out just those settings, and nothing leaves your computer. Without the Tweek app, set them yourself under ⚙.
+Tweek's public API doesn't share these settings, so the widget reads them from the Tweek app's local data on your PC. It only reads, picks out just those settings and the task order, and nothing leaves your computer. Without the Tweek app, set them yourself under ⚙.
 
 ## FAQ
 
 **Does it work offline?** Yes. It shows the last tasks it saw and catches up when you're back online.
 
-**Will it use up my API limit?** It's careful. It checks every 10 minutes by default (adjustable from 5 to 60), and it doesn't re-download days it fetched in the last few minutes.
+**Will it use up my API limit?** It's careful. With the Tweek app installed it only fetches when a task actually changes. Otherwise it checks every 10 minutes by default (adjustable from 5 to 60), and it doesn't re-download days it fetched in the last few minutes.
 
 **How do I uninstall it?** Use Windows **Settings → Apps → Tweek Notes → Uninstall**. To also delete its cache and settings, remove `%APPDATA%\TweekNotes`.
 

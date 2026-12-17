@@ -52,6 +52,9 @@ pub struct LocalTweek {
     pub week_starts_on: Option<u32>,
     /// e.g. "MM-DD-YYYY".
     pub date_format: Option<String>,
+    /// Task id -> (sortGroupIndex, sortIndex): the order tasks have in the Tweek app.
+    /// The public API doesn't return these, so they only come from the app's own data.
+    pub order: HashMap<String, (i64, i64)>,
 }
 
 const FIELDS: [&str; 5] = [
@@ -94,14 +97,122 @@ pub fn read(calendar_ids: &[String]) -> Option<LocalTweek> {
     for (_, path) in &tables {
         if let Some(bytes) = std::fs::read(path).ok().and_then(|b| table_blocks(&b)) {
             scan(&bytes, calendar_ids, &mut out, true);
+            scan_order(&bytes, &mut out.order, true);
         }
     }
     for (_, path) in &logs {
         if let Ok(b) = std::fs::read(path) {
-            scan(&log_records(&b), calendar_ids, &mut out, false);
+            let raw = log_records(&b);
+            scan(&raw, calendar_ids, &mut out, false);
+            scan_order(&raw, &mut out.order, false);
         }
     }
     (out.week_starts_on.is_some() || out.date_format.is_some() || !out.calendars.is_empty()).then_some(out)
+}
+
+/// Task order: each `documents/todos/<id>` record carries `sortGroupIndex` and
+/// `sortIndex` integer fields somewhere after its name.
+fn scan_order(raw: &[u8], out: &mut HashMap<String, (i64, i64)>, first_wins: bool) {
+    const NAME: &[u8] = b"documents/todos/";
+    let text: Vec<u8> = raw.iter().copied().filter(|&b| b != 0).collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut i = 0;
+    while let Some(k) = find(&text[i..], NAME) {
+        let start = i + k + NAME.len();
+        let id: String = text[start..].iter().take_while(|c| c.is_ascii_alphanumeric()).map(|&c| c as char).collect();
+        // the record runs until the next document name (or a few KB at most)
+        let end = find(&text[start..], NAME).map(|e| start + e).unwrap_or(text.len()).min(start + 4096);
+        i = start;
+        if id.len() < 16 || id.len() > 40 {
+            continue;
+        }
+        let rec = &text[start..end];
+        let (Some(group), Some(index)) = (int_field(rec, b"sortGroupIndex"), int_field(rec, b"sortIndex")) else {
+            continue;
+        };
+        if first_wins && !seen.insert(id.clone()) {
+            continue;
+        }
+        out.insert(id, (group, index));
+    }
+}
+
+/// `<name>` … `integerValue` … digits, as Firestore serializes an integer field.
+fn int_field(rec: &[u8], name: &[u8]) -> Option<i64> {
+    let mut i = 0;
+    while let Some(k) = find(&rec[i..], name) {
+        let after = i + k + name.len();
+        i = after;
+        let window = &rec[after..(after + 24).min(rec.len())];
+        let Some(v) = find(window, b"integerValue") else { continue };
+        let digits_from = after + v + b"integerValue".len();
+        let tail = &rec[digits_from..(digits_from + 8).min(rec.len())];
+        let Some(d) = tail.iter().position(|c| c.is_ascii_digit() || *c == b'-') else { continue };
+        let s: String = rec[digits_from + d..]
+            .iter()
+            .enumerate()
+            .take_while(|(j, c)| c.is_ascii_digit() || (*j == 0 && **c == b'-'))
+            .map(|(_, &c)| c as char)
+            .collect();
+        if let Ok(n) = s.parse() {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Calls `on_change` (on a background thread) shortly after a task changes in the Tweek
+/// app, whether edited there or synced in from the cloud. The app also rewrites
+/// bookkeeping records every few seconds, so only new log bytes that touch a task count.
+pub fn watch(on_change: impl Fn() + Send + 'static) {
+    let Some(dir) = data_dir() else { return };
+    std::thread::Builder::new()
+        .name("tweek-watch".into())
+        .spawn(move || {
+            let mut sizes: HashMap<PathBuf, u64> = HashMap::new();
+            let mut first = true;
+            let mut pending = false;
+            loop {
+                let mut touched = false;
+                let mut seen: HashMap<PathBuf, u64> = HashMap::new();
+                for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let path = e.path();
+                    if path.extension().and_then(|x| x.to_str()) != Some("log") {
+                        continue;
+                    }
+                    let Ok(len) = e.metadata().map(|m| m.len()) else { continue };
+                    let from = sizes.get(&path).copied().unwrap_or(0);
+                    if !first && len > from && new_bytes_touch_tasks(&path, if len >= from { from } else { 0 }) {
+                        touched = true;
+                    }
+                    seen.insert(path, len);
+                }
+                sizes = seen;
+                first = false;
+                if touched {
+                    pending = true; // fire after one quiet tick, so a burst counts once
+                } else if pending {
+                    pending = false;
+                    on_change();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(700));
+            }
+        })
+        .ok();
+}
+
+fn new_bytes_touch_tasks(path: &Path, from: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    if f.seek(SeekFrom::Start(from)).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if f.take(8 << 20).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text: Vec<u8> = buf.into_iter().filter(|&b| b != 0).collect();
+    find(&text, b"documents/todos/").is_some()
 }
 
 /// Pick the fields out of raw (decompressed) bytes.
@@ -348,11 +459,28 @@ mod tests {
         assert_eq!(out.calendars[CAL].sort_timed, Some(true));
     }
 
+    #[test]
+    fn reads_task_order_from_firestore_records() {
+        let rec = b"documents/todos/MHwFEA5Qe7DFvj0fhqhc\x01\".fields\".sortGroupIndexo\".integerValue\".0{\".texto\".stringValue\".x{\".sortIndexo\".integerValue\".4794901140000{documents/todos/AAAAAAAAAAAAAAAAAAAA\".sortIndexo\".integerValue\".-5";
+        let mut out = HashMap::new();
+        scan_order(rec, &mut out, false);
+        assert_eq!(out.get("MHwFEA5Qe7DFvj0fhqhc"), Some(&(0, 4794901140000)));
+        assert!(!out.contains_key("AAAAAAAAAAAAAAAAAAAA"), "no group index, no entry");
+    }
+
     /// Run by hand on a machine with the Tweek app: prints only the extracted settings.
     #[test]
     #[ignore]
     fn live_read() {
         let ids: Vec<String> = std::env::var("TWEEK_CAL").map(|s| vec![s]).unwrap_or_default();
-        println!("{:#?}", read(&ids));
+        let r = read(&ids);
+        println!("{:#?}", r.as_ref().map(|r| (&r.calendars, r.week_starts_on, &r.date_format, r.order.len())));
+        if let (Some(r), Ok(ids)) = (r, std::env::var("TASK_IDS")) {
+            for id in ids.split(',') {
+                println!("{id} {:?}", r.order.get(id));
+            }
+        }
     }
 }
+
+
