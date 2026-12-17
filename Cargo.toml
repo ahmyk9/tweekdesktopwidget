@@ -1,0 +1,29 @@
+[package]
+name = "tweekwidget"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = { version = "0.4.46", features = ["serde"] }
+iana-time-zone = "0.1.65"
+keyring = { version = "3", features = ["windows-native"] }
+open = "5.4.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls", "charset", "http2", "system-proxy"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+slint = { version = "1.19", features = ["backend-winit", "unstable-winit-030"] }
+slint_borderless_windows = { git = "https://github.com/Drew-Chase/slint_borderless_windows.git" }
+tokio = { version = "1.54.2", features = ["rt", "sync", "time"] }
+toml = "1.2.3"
+tray-icon = "0.28.0"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_Security"] }
+
+[build-dependencies]
+slint-build = "1.19"
+winresource = "0.1.34"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

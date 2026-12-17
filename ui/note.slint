@@ -1,0 +1,703 @@
+import { Theme } from "theme.slint";
+import { ArrowButton, CheckCircle, NoteMarker, TextButton, Field } from "widgets.slint";
+
+export { Theme }
+
+export struct TaskRow {
+    id: string,
+    text: string,
+    done: bool,
+    has-note: bool,
+    // created locally, not yet confirmed by Tweek
+    pending: bool,
+    has-color: bool,
+    color: color,
+}
+
+component TaskItem inherits Rectangle {
+    in property <TaskRow> task;
+    callback toggle();
+    callback open();
+    callback edit();
+    height: 44px;
+    border-radius: 10px;
+    background: row-ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 100ms; }
+
+    // click: open in Tweek; right-click: edit inside the widget
+    row-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open(); }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.up && e.button == PointerEventButton.right {
+                root.edit();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 4px;
+        spacing: 10px;
+
+        if root.task.has-color: Rectangle {
+            width: 6px;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.task.color;
+            }
+        }
+
+        title := Rectangle {
+            min-width: 24px;
+            preferred-width: label.preferred-width;
+            horizontal-stretch: 0;
+
+            label := Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.task.text;
+                font-size: 16px;
+                font-weight: 500;
+                color: root.task.done || root.task.pending ? Theme.faint : Theme.fg;
+                vertical-alignment: center;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+
+            // strikethrough for done tasks
+            if root.task.done: Rectangle {
+                x: 0;
+                y: parent.height / 2 + 1px;
+                height: 1.5px;
+                width: min(label.preferred-width, parent.width);
+                background: Theme.faint;
+            }
+        }
+
+        if root.task.has-note: Rectangle {
+            width: 12px;
+            horizontal-stretch: 0;
+            NoteMarker { tint: root.task.done ? Theme.faint : Theme.fg; }
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        CheckCircle {
+            checked: root.task.done;
+            enabled: !root.task.pending;
+            toggled => { root.toggle(); }
+        }
+    }
+}
+
+component AddRow inherits Rectangle {
+    callback submit(string);
+    height: 44px;
+    border-radius: 10px;
+    background: input.has-focus ? Theme.hover : ta.has-hover ? Theme.hover : transparent;
+
+    ta := TouchArea {
+        mouse-cursor: text;
+        clicked => { input.focus(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        Rectangle {
+            width: 16px;
+            Path {
+                width: 12px;
+                height: 12px;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                stroke: Theme.faint;
+                stroke-width: 1.6px;
+                fill: transparent;
+                commands: "M 6 1 L 6 11 M 1 6 L 11 6";
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            Text {
+                x: 0;
+                visible: input.text == "";
+                text: "add task";
+                color: Theme.faint;
+                font-size: 16px;
+                height: parent.height;
+                vertical-alignment: center;
+            }
+            input := TextInput {
+                width: parent.width;
+                height: parent.height;
+                single-line: true;
+                vertical-alignment: center;
+                font-size: 16px;
+                font-weight: 500;
+                color: Theme.fg;
+                selection-background-color: Theme.outline;
+                selection-foreground-color: Theme.fg;
+                accepted => {
+                    root.submit(self.text);
+                    self.text = "";
+                }
+            }
+        }
+    }
+}
+
+component Banner inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    callback dismiss();
+    height: msg.preferred-height + 16px;
+    border-radius: 10px;
+    background: Theme.warn-bg;
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+        spacing: 6px;
+        msg := Text {
+            text: root.text;
+            color: Theme.warn-fg;
+            font-size: 12.5px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Rectangle {
+            width: 24px;
+            Path {
+                width: 8px;
+                height: 8px;
+                viewbox-width: 8;
+                viewbox-height: 8;
+                stroke: Theme.warn-fg;
+                stroke-width: 1.4px;
+                fill: transparent;
+                commands: "M 1 1 L 7 7 M 7 1 L 1 7";
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.dismiss(); }
+            }
+        }
+    }
+}
+
+// The header: big bold date + muted weekday, round arrow buttons. Drags the window.
+component Header inherits Rectangle {
+    in property <string> date-label;
+    in property <string> weekday-label;
+    in property <bool> is-today;
+    callback drag();
+    callback prev();
+    callback next();
+    callback today();
+    callback close();
+    callback settings();
+    height: 76px;
+
+    drag-ta := TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.drag();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 24px;
+        padding-right: 18px;
+        padding-top: 18px;
+        padding-bottom: 12px;
+        spacing: 8px;
+
+        date := Rectangle {
+            horizontal-stretch: 0;
+            preferred-width: labels.preferred-width;
+            min-width: 60px;
+            labels := HorizontalLayout {
+                spacing: 9px;
+                Text {
+                    text: root.date-label;
+                    font-family: Theme.display-font;
+                    font-weight: 700;
+                    font-size: 34px;
+                    letter-spacing: -0.8px;
+                    color: Theme.fg;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.weekday-label;
+                    font-family: Theme.display-font;
+                    font-weight: 700;
+                    font-size: 34px;
+                    letter-spacing: -0.8px;
+                    color: date-ta.has-hover && !root.is-today ? Theme.subtle : Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+            // clicking the date jumps back to today
+            date-ta := TouchArea {
+                mouse-cursor: root.is-today ? default : pointer;
+                clicked => { root.today(); }
+            }
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        // hide/close this note; only visible while hovering the header
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                opacity: drag-ta.has-hover || close-ta.has-hover ? 1 : 0;
+                animate opacity { duration: 150ms; }
+                background: close-ta.has-hover ? Theme.hover : transparent;
+                Path {
+                    width: 8px;
+                    height: 8px;
+                    viewbox-width: 8;
+                    viewbox-height: 8;
+                    stroke: Theme.faint;
+                    stroke-width: 1.4px;
+                    fill: transparent;
+                    commands: "M 1 1 L 7 7 M 7 1 L 1 7";
+                }
+                close-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.close(); }
+                }
+            }
+        }
+
+        // settings: API key, launch at startup, theme, ...
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                border-radius: 16px;
+                background: gear-ta.pressed ? Theme.pressed : gear-ta.has-hover ? Theme.hover : transparent;
+                Image {
+                    source: @image-url("../assets/gear.svg");
+                    width: 18px;
+                    height: 18px;
+                    colorize: gear-ta.has-hover ? Theme.fg : Theme.faint;
+                }
+                gear-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.settings(); }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: 8px;
+                ArrowButton { left: true; clicked => { root.prev(); } }
+                ArrowButton { left: false; clicked => { root.next(); } }
+            }
+        }
+    }
+}
+
+component KeyPrompt inherits VerticalLayout {
+    callback submit(string);
+    callback open-help();
+    padding-left: 24px;
+    padding-right: 24px;
+    padding-top: 8px;
+    spacing: 12px;
+    alignment: start;
+
+    Text {
+        text: "connect tweek";
+        font-size: 18px;
+        font-weight: 500;
+        color: Theme.fg;
+    }
+    Text {
+        text: "In Tweek, open Settings → Account → API & MCP integrations, create a personal API key and paste it here. It's stored in Windows Credential Manager.";
+        wrap: word-wrap;
+        font-size: 13.5px;
+        color: Theme.subtle;
+    }
+    key := Field {
+        placeholder: "paste API key";
+        password: true;
+        accepted(t) => { root.submit(t); }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        TextButton {
+            text: "save";
+            primary: true;
+            clicked => { root.submit(key.text); }
+        }
+        TextButton {
+            text: "open tweek";
+            clicked => { root.open-help(); }
+        }
+    }
+}
+
+component DetailPanel inherits Rectangle {
+    in-out property <string> text;
+    in-out property <string> note;
+    in-out property <bool> done;
+    in property <string> date-label;
+    in property <string> weekday-label;
+    in property <bool> recurring;
+    in-out property <bool> confirm-delete;
+    callback back();
+    callback save();
+    callback shift-date(int);
+    callback delete();
+    callback open-tweek();
+    callback drag();
+
+    VerticalLayout {
+        // header row: back arrow, drag area, delete
+        Rectangle {
+            height: 70px;
+            TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        root.drag();
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                padding-top: 18px;
+                padding-bottom: 14px;
+                spacing: 10px;
+                ArrowButton { left: true; clicked => { root.back(); } }
+                Text {
+                    text: root.recurring ? "repeating task" : "task";
+                    color: Theme.faint;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 34px;
+                    height: 34px;
+                    border-radius: 17px;
+                    border-width: 1.5px;
+                    border-color: del-ta.has-hover ? Theme.danger : Theme.outline;
+                    background: del-ta.has-hover ? Theme.hover : transparent;
+                    // trash icon
+                    Path {
+                        width: 14px;
+                        height: 14px;
+                        viewbox-width: 14;
+                        viewbox-height: 14;
+                        stroke: del-ta.has-hover ? Theme.danger : Theme.fg;
+                        stroke-width: 1.4px;
+                        fill: transparent;
+                        commands: "M 2 3.5 L 12 3.5 M 5.5 3.5 L 5.5 1.8 L 8.5 1.8 L 8.5 3.5 M 3.3 3.5 L 4 12.4 L 10 12.4 L 10.7 3.5";
+                    }
+                    del-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.confirm-delete = true; }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-bottom: 18px;
+            spacing: 14px;
+            vertical-stretch: 1;
+
+            // title + done
+            HorizontalLayout {
+                spacing: 10px;
+                title-input := TextInput {
+                    text <=> root.text;
+                    single-line: false;
+                    wrap: word-wrap;
+                    font-family: Theme.display-font;
+                    font-weight: 700;
+                    font-size: 22px;
+                    color: root.done ? Theme.faint : Theme.fg;
+                    selection-background-color: Theme.outline;
+                    selection-foreground-color: Theme.fg;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: start;
+                    CheckCircle {
+                        checked: root.done;
+                        toggled => { root.done = !root.done; }
+                    }
+                }
+            }
+
+            // date with prev / next
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text {
+                    text: root.date-label + " " + root.weekday-label;
+                    color: Theme.subtle;
+                    font-size: 14px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    min-width: 90px;
+                }
+                Rectangle {
+                    width: 28px; height: 28px; border-radius: 14px;
+                    border-width: 1px; border-color: Theme.outline;
+                    background: pd-ta.has-hover ? Theme.hover : transparent;
+                    Path { width: 8px; height: 10px; viewbox-width: 8; viewbox-height: 10; stroke: Theme.fg; stroke-width: 1.4px; fill: transparent; commands: "M 6 1 L 2 5 L 6 9"; }
+                    pd-ta := TouchArea { mouse-cursor: pointer; clicked => { root.shift-date(-1); } }
+                }
+                Rectangle {
+                    width: 28px; height: 28px; border-radius: 14px;
+                    border-width: 1px; border-color: Theme.outline;
+                    background: nd-ta.has-hover ? Theme.hover : transparent;
+                    Path { width: 8px; height: 10px; viewbox-width: 8; viewbox-height: 10; stroke: Theme.fg; stroke-width: 1.4px; fill: transparent; commands: "M 2 1 L 6 5 L 2 9"; }
+                    nd-ta := TouchArea { mouse-cursor: pointer; clicked => { root.shift-date(1); } }
+                }
+            }
+
+            // note
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 80px;
+                border-radius: 10px;
+                background: Theme.field;
+                note-flick := Flickable {
+                    x: 12px;
+                    y: 10px;
+                    width: parent.width - 24px;
+                    height: parent.height - 20px;
+                    content-height: max(self.height, note-input.preferred-height);
+                    note-input := TextInput {
+                        width: parent.width;
+                        height: max(note-flick.height, self.preferred-height);
+                        text <=> root.note;
+                        single-line: false;
+                        wrap: word-wrap;
+                        font-size: 14px;
+                        color: Theme.fg;
+                        selection-background-color: Theme.outline;
+                        selection-foreground-color: Theme.fg;
+                    }
+                }
+                Text {
+                    x: 12px;
+                    y: 10px;
+                    visible: root.note == "" && !note-input.has-focus;
+                    text: "note";
+                    color: Theme.faint;
+                    font-size: 14px;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                TextButton { text: "open in tweek"; clicked => { root.open-tweek(); } }
+                Rectangle { horizontal-stretch: 1; }
+                TextButton { text: "save"; primary: true; clicked => { root.save(); } }
+            }
+        }
+    }
+
+    // delete confirmation
+    if root.confirm-delete: Rectangle {
+        background: Theme.bg.with-alpha(0.92);
+        TouchArea { }
+        VerticalLayout {
+            alignment: center;
+            padding: 28px;
+            spacing: 16px;
+            Text {
+                text: root.recurring ? "Delete this occurrence?" : "Delete this task?";
+                font-size: 18px;
+                font-weight: 500;
+                color: Theme.fg;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.recurring ? "Only this day is removed; the rest of the series stays." : "It goes to Deleted items in Tweek for 30 days.";
+                font-size: 13px;
+                color: Theme.subtle;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 10px;
+                TextButton { text: "cancel"; clicked => { root.confirm-delete = false; } }
+                TextButton { text: "delete"; primary: true; destructive: true; clicked => { root.delete(); } }
+            }
+        }
+    }
+}
+
+export component NoteWindow inherits Window {
+    no-frame: true;
+    always-on-top: false;
+    title: "Tweek Notes";
+    icon: @image-url("../assets/icon.png");
+    background: Theme.bg;
+    default-font-family: Theme.body-font;
+    default-font-size: 16px;
+    min-width: 260px;
+    min-height: 220px;
+    preferred-width: 380px;
+    preferred-height: 430px;
+
+    in property <string> date-label: "dec 17";
+    in property <string> weekday-label: "thu";
+    in property <bool> is-today: true;
+    in property <[TaskRow]> tasks;
+    in property <bool> needs-key;
+    in property <string> banner-text;
+    in property <string> status-text;
+
+    // detail panel
+    in property <bool> detail-open;
+    in-out property <string> detail-text;
+    in-out property <string> detail-note;
+    in-out property <bool> detail-done;
+    in property <string> detail-date-label;
+    in property <string> detail-weekday-label;
+    in property <bool> detail-recurring;
+    in-out property <bool> detail-confirm-delete;
+
+    callback drag();
+    callback prev-day();
+    callback next-day();
+    callback go-today();
+    callback toggle-task(string);
+    callback open-task(string);
+    callback edit-task(string);
+    callback add-task(string);
+    callback submit-key(string);
+    callback open-help();
+    callback banner-clicked();
+    callback dismiss-banner();
+    callback detail-back();
+    callback detail-save();
+    callback detail-shift-date(int);
+    callback detail-delete();
+    callback detail-open-tweek();
+    callback close-note();
+    callback open-settings();
+
+    if !root.detail-open: VerticalLayout {
+        Header {
+            date-label: root.date-label;
+            weekday-label: root.weekday-label;
+            is-today: root.is-today;
+            drag => { root.drag(); }
+            prev => { root.prev-day(); }
+            next => { root.next-day(); }
+            today => { root.go-today(); }
+            settings => { root.open-settings(); }
+            close => { root.close-note(); }
+        }
+
+        if root.banner-text != "": HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 6px;
+            Banner {
+                text: root.banner-text;
+                clicked => { root.banner-clicked(); }
+                dismiss => { root.dismiss-banner(); }
+            }
+        }
+
+        if root.needs-key: KeyPrompt {
+            vertical-stretch: 1;
+            submit(k) => { root.submit-key(k); }
+            open-help => { root.open-help(); }
+        }
+
+        if !root.needs-key: Rectangle {
+            vertical-stretch: 1;
+
+            flick := Flickable {
+                content-height: list.preferred-height;
+                list := VerticalLayout {
+                    width: flick.width;
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    padding-top: 4px;
+                    padding-bottom: 16px;
+                    spacing: 2px;
+                    alignment: start;
+                    for t in root.tasks: TaskItem {
+                        task: t;
+                        toggle => { root.toggle-task(t.id); }
+                        open => { root.open-task(t.id); }
+                        edit => { root.edit-task(t.id); }
+                    }
+                    AddRow {
+                        submit(text) => { root.add-task(text); }
+                    }
+                    if root.status-text != "": Text {
+                        text: root.status-text;
+                        color: Theme.faint;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            // thin scroll indicator, only when the list overflows
+            if flick.content-height > flick.height: Rectangle {
+                x: parent.width - 5px;
+                width: 3px;
+                border-radius: 1.5px;
+                background: Theme.outline;
+                height: max(24px, flick.height * flick.height / flick.content-height);
+                y: -flick.content-y / (flick.content-height - flick.height) * (flick.height - self.height);
+            }
+        }
+    }
+
+    if root.detail-open: DetailPanel {
+        text <=> root.detail-text;
+        note <=> root.detail-note;
+        done <=> root.detail-done;
+        confirm-delete <=> root.detail-confirm-delete;
+        date-label: root.detail-date-label;
+        weekday-label: root.detail-weekday-label;
+        recurring: root.detail-recurring;
+        back => { root.detail-back(); }
+        save => { root.detail-save(); }
+        shift-date(n) => { root.detail-shift-date(n); }
+        delete => { root.detail-delete(); }
+        open-tweek => { root.detail-open-tweek(); }
+        drag => { root.drag(); }
+    }
+}

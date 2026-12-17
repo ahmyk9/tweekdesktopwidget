@@ -1,0 +1,143 @@
+import { Theme } from "theme.slint";
+
+// Solid round nav button with a chevron, as in Tweek's own header (and the mockup).
+export component ArrowButton inherits Rectangle {
+    in property <bool> left;
+    callback clicked;
+    width: 32px;
+    height: 32px;
+    border-radius: self.width / 2;
+    background: ta.pressed ? Theme.fg.with-alpha(0.7) : ta.has-hover ? Theme.fg.with-alpha(0.85) : Theme.fg;
+    animate background { duration: 100ms; }
+
+    Path {
+        width: 8px;
+        height: 12px;
+        x: (parent.width - self.width) / 2 + (root.left ? -1px : 1px);
+        viewbox-width: 8;
+        viewbox-height: 12;
+        stroke: Theme.bg;
+        stroke-width: 1.8px;
+        fill: transparent;
+        commands: root.left ? "M 6.5 1 L 1.5 6 L 6.5 11" : "M 1.5 1 L 6.5 6 L 1.5 11";
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Circle with a check mark: outlined when open, filled when done.
+export component CheckCircle inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled;
+    width: 32px;
+    min-height: 32px;
+
+    circle := Rectangle {
+        width: 20px;
+        height: 20px;
+        border-radius: self.width / 2;
+        border-width: root.checked ? 0px : 1.5px;
+        border-color: ta.has-hover ? Theme.fg : Theme.fg.with-alpha(0.85);
+        background: root.checked ? Theme.faint : ta.has-hover ? Theme.hover : transparent;
+        animate background { duration: 120ms; }
+
+        Path {
+            width: 10px;
+            height: 10px;
+            viewbox-width: 10;
+            viewbox-height: 10;
+            stroke: root.checked ? Theme.bg : Theme.fg;
+            stroke-width: 1.5px;
+            fill: transparent;
+            commands: "M 1.6 5.2 L 4 7.6 L 8.4 2.6";
+        }
+    }
+
+    opacity: root.enabled ? 1 : 0.35;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+// The "=" marker shown after a task title when the task has a note.
+export component NoteMarker inherits Rectangle {
+    in property <color> tint;
+    width: 12px;
+    height: 8px;
+    Rectangle { x: 0; y: 1px; width: 12px; height: 1.5px; border-radius: 1px; background: root.tint; }
+    Rectangle { x: 0; y: 5.5px; width: 8px; height: 1.5px; border-radius: 1px; background: root.tint; }
+}
+
+// Small text button ("save", "cancel", "open in tweek").
+export component TextButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> destructive;
+    callback clicked;
+    height: 32px;
+    min-width: label.preferred-width + 28px;
+    border-radius: self.height / 2;
+    border-width: root.primary ? 0px : 1.5px;
+    border-color: ta.has-hover ? Theme.fg : Theme.outline;
+    background: root.primary ? (root.destructive ? Theme.danger : Theme.fg)
+        : ta.pressed ? Theme.pressed : ta.has-hover ? Theme.hover : transparent;
+
+    label := Text {
+        text: root.text;
+        font-size: 14px;
+        font-weight: 500;
+        color: root.primary ? (root.destructive ? #ffffff : Theme.bg) : (root.destructive ? Theme.danger : Theme.fg);
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Single-line text field with a placeholder.
+export component Field inherits Rectangle {
+    in property <string> placeholder;
+    in property <bool> password;
+    in property <length> font-size: 15px;
+    in-out property <string> text <=> input.text;
+    callback accepted(string);
+    height: 40px;
+    border-radius: 10px;
+    background: Theme.field;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.outline : transparent;
+
+    public function focus-input() { input.focus(); }
+
+    Text {
+        x: 12px;
+        visible: input.text == "";
+        text: root.placeholder;
+        color: Theme.faint;
+        font-size: root.font-size;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+
+    input := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        vertical-alignment: center;
+        single-line: true;
+        input-type: root.password ? InputType.password : InputType.text;
+        color: Theme.fg;
+        selection-background-color: Theme.outline;
+        selection-foreground-color: Theme.fg;
+        font-size: root.font-size;
+        accepted => { root.accepted(self.text); }
+    }
+}

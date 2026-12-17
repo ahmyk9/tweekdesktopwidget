@@ -1,0 +1,10 @@
+{
+  "data": [
+    { "id": "t1", "calendarId": "cal1", "text": "Buy groceries", "done": false, "date": "2026-12-17", "color": "blank", "note": null, "order": 1 },
+    { "id": "t2", "calendarId": "cal1", "text": "Water the plants", "done": true, "date": "2026-12-17", "note": "", "listId": null },
+    { "id": "rec123_20261217", "calendarId": "cal1", "text": "Weekly review", "done": null, "date": "2026-12-17", "recurringTodoId": "rec123", "virtual": true, "freq": 1, "dtStart": "2026-12-01" },
+    { "id": "t4", "calendarId": "cal1", "text": "Morning run", "done": false, "date": "2026-12-17", "color": "pink", "note": "5 km\nstretch after", "isoDate": "2026-12-17T09:00:00+11:00", "order": 4 }
+  ],
+  "pageSize": 4,
+  "nextDocId": null
+}

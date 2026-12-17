@@ -1,0 +1,26 @@
+import "../assets/fonts/Inter-Regular.ttf";
+import "../assets/fonts/Inter-Medium.ttf";
+import "../assets/fonts/InterDisplay-Bold.ttf";
+
+// Tweek's look: pure black/white, bold display date, muted weekday, hairline controls.
+export global Theme {
+    in-out property <bool> dark: true;
+
+    out property <color> bg: dark ? #000000 : #ffffff;
+    out property <color> fg: dark ? #ffffff : #000000;
+    // weekday next to the date ("thu" in the mockup)
+    out property <color> muted: dark ? #3a3a3a : #cfcfcf;
+    // done tasks, placeholders, secondary text
+    out property <color> faint: dark ? #6b6b6b : #a3a3a3;
+    out property <color> subtle: dark ? #8f8f8f : #737373;
+    out property <color> outline: dark ? #5a5a5a : #c4c4c4;
+    out property <color> hover: dark ? #121212 : #f4f4f4;
+    out property <color> pressed: dark ? #1d1d1d : #ebebeb;
+    out property <color> field: dark ? #0e0e0e : #f6f6f6;
+    out property <color> danger: #cd2c54;
+    out property <color> warn-bg: dark ? #2b1219 : #fbe9ee;
+    out property <color> warn-fg: dark ? #ff8aa5 : #a3203f;
+
+    out property <string> display-font: "Inter Display";
+    out property <string> body-font: "Inter";
+}

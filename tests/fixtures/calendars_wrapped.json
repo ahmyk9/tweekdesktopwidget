@@ -1,0 +1,5 @@
+{ "data": [
+  { "id": "cal1", "name": "Personal", "ownerId": "u1", "role": "ROLE_OWNER", "isDefault": true,
+    "lists": [ { "id": "l1", "name": "Someday", "hidden": false, "webHidden": false } ] },
+  { "id": "cal2", "name": "Work", "ownerId": "u2", "role": "ROLE_EDITOR", "isDefault": false, "lists": [] }
+] }

@@ -1,0 +1,1068 @@
+//! UI-thread controller: owns the note windows, the cache and the config, and turns
+//! worker events into UI updates. Everything here runs on the Slint event loop.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use chrono::{Days, NaiveDate};
+use serde_json::{Map, Value, json};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+use slint::{Color, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use slint_borderless_windows::{TitlebarSetup, WindowFrame};
+
+use crate::api::{self, ApiError};
+use crate::cache::{Cache, FRESH_SECS};
+use crate::config::{self, Config, MAX_NOTES, ThemeMode, WindowGeom};
+use crate::dates::{self, today};
+use crate::keystore;
+use crate::model::{Calendar, Task, UpdateType, builtin_color};
+use crate::worker::{self, Cmd, Ev, WriteCtx, WriteKind};
+use crate::{NoteWindow, TaskRow, Theme};
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with the app state. Returns `None` if the app isn't running (or on re-entry).
+pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut guard) => guard.as_mut().map(f),
+        Err(_) => {
+            eprintln!("tweekwidget: app state re-entered; call deferred");
+            None
+        }
+    })
+}
+
+/// Run `f` on the next event-loop turn, outside any current borrow.
+fn later(f: impl FnOnce(&mut App) + 'static) {
+    Timer::single_shot(Duration::ZERO, move || {
+        with_app(f);
+    });
+}
+
+pub fn handle_event(ev: Ev) {
+    with_app(|a| a.on_event(ev));
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    Launch,
+    Navigate,
+    Focus,
+    Poll,
+    AfterWrite,
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BannerKind {
+    Unauthorized,
+    RateLimited,
+    Info,
+}
+
+#[derive(Debug, Clone)]
+struct Banner {
+    kind: BannerKind,
+    text: String,
+}
+
+struct Detail {
+    task_id: String,
+    day: NaiveDate,
+    new_day: NaiveDate,
+}
+
+struct Note {
+    id: u32,
+    ui: NoteWindow,
+    frame: Option<WindowFrame<NoteWindow>>,
+    day: NaiveDate,
+    detail: Option<Detail>,
+}
+
+pub struct App {
+    cfg: Config,
+    cache: Cache,
+    tx: worker::Sender,
+    tz: String,
+    has_key: bool,
+    show_key_prompt: bool,
+    calendars: Vec<Calendar>,
+    calendar: Option<String>,
+    notes: Vec<Note>,
+    next_note_id: u32,
+    hidden: bool,
+    banner: Option<Banner>,
+    /// Set after a 401/429: no automatic fetches until a manual refresh or a new key.
+    paused: bool,
+    /// Optimistic done state: task id -> (value shown, writes in flight).
+    pending_done: HashMap<String, (bool, u32)>,
+    in_flight: HashSet<(String, NaiveDate)>,
+    refetch_days: HashSet<NaiveDate>,
+    last_focus_refresh: Option<Instant>,
+    last_today: NaiveDate,
+    next_tmp: u64,
+    poll_timer: Timer,
+    tick_timer: Timer,
+    refetch_timer: Timer,
+    geom_timer: Timer,
+}
+
+pub fn start(tx: worker::Sender) {
+    let cfg = Config::load(&config::config_path());
+    let cache = Cache::load(&config::cache_path());
+    let key = keystore::load();
+    if let Some(k) = &key {
+        let _ = tx.send(Cmd::SetKey(Some(k.clone())));
+    }
+    let calendar = cfg.calendar_id.clone().or_else(|| cache.default_calendar.clone());
+    let app = App {
+        hidden: false,
+        cfg,
+        cache,
+        tx,
+        tz: dates::local_timezone(),
+        has_key: key.is_some(),
+        show_key_prompt: false,
+        calendars: Vec::new(),
+        calendar,
+        notes: Vec::new(),
+        next_note_id: 1,
+        banner: None,
+        paused: false,
+        pending_done: HashMap::new(),
+        in_flight: HashSet::new(),
+        refetch_days: HashSet::new(),
+        last_focus_refresh: None,
+        last_today: today(),
+        next_tmp: 1,
+        poll_timer: Timer::default(),
+        tick_timer: Timer::default(),
+        refetch_timer: Timer::default(),
+        geom_timer: Timer::default(),
+    };
+    APP.with(|c| *c.borrow_mut() = Some(app));
+    with_app(|a| {
+        let geoms: Vec<Option<WindowGeom>> = if a.cfg.notes.is_empty() {
+            vec![None]
+        } else {
+            a.cfg.notes.iter().copied().map(Some).collect()
+        };
+        for g in geoms {
+            a.open_note(g);
+        }
+        a.restart_poll_timer();
+        a.tick_timer.start(TimerMode::Repeated, Duration::from_secs(30), || {
+            with_app(|a| a.tick());
+        });
+        a.kick_off(Reason::Launch);
+    });
+}
+
+pub fn shutdown() {
+    with_app(|a| {
+        a.save_geoms();
+        a.save_cache();
+    });
+}
+
+impl App {
+    fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+    }
+
+    fn save_cache(&mut self) {
+        self.cache.prune(today());
+        if let Err(e) = self.cache.save(&config::cache_path()) {
+            eprintln!("tweekwidget: saving cache failed: {e}");
+        }
+    }
+
+    fn save_config(&self) {
+        if let Err(e) = self.cfg.save(&config::config_path()) {
+            eprintln!("tweekwidget: saving config failed: {e}");
+        }
+    }
+
+    // ---- windows -------------------------------------------------------------------
+
+    fn default_geom(&self) -> WindowGeom {
+        let (_l, top, right, _b) = crate::win32::work_area();
+        let scale = crate::win32::system_scale();
+        let n = self.notes.len() as i32;
+        let (w, h) = (380.0_f32, 430.0_f32);
+        WindowGeom {
+            x: right - ((w + 24.0) * scale) as i32 - n * (40.0 * scale) as i32,
+            y: top + (24.0 * scale) as i32 + n * (40.0 * scale) as i32,
+            width: w,
+            height: h,
+        }
+    }
+
+    pub fn open_note(&mut self, geom: Option<WindowGeom>) {
+        if self.notes.len() >= MAX_NOTES {
+            return;
+        }
+        let ui = NoteWindow::new().expect("create note window");
+        ui.global::<Theme>().set_dark(self.cfg.theme == ThemeMode::Dark);
+        let id = self.next_note_id;
+        self.next_note_id += 1;
+        wire_note(&ui, id);
+
+        let geom = geom.map(crate::win32::clamp_to_screen).unwrap_or_else(|| self.default_geom());
+        ui.window().set_size(slint::LogicalSize::new(geom.width, geom.height));
+        ui.window().set_position(slint::PhysicalPosition::new(geom.x, geom.y));
+        let mut frame = None;
+        if !self.hidden {
+            ui.show().expect("show note window");
+            frame = ui.as_weak().setup_borderless().ok();
+            crate::win32::make_tool_window(ui.window());
+            crate::win32::set_border(ui.window(), self.cfg.theme == ThemeMode::Dark);
+        }
+        ui.window().on_winit_window_event(move |_w, ev| {
+            match ev {
+                WindowEvent::Focused(true) => later(move |a| a.on_focus(id)),
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => later(|a| a.geom_changed()),
+                _ => {}
+            }
+            EventResult::Propagate
+        });
+        self.notes.push(Note { id, ui, frame, day: today(), detail: None });
+        if let Some(n) = self.notes.last() {
+            self.render(n);
+        }
+    }
+
+    fn note(&self, id: u32) -> Option<&Note> {
+        self.notes.iter().find(|n| n.id == id)
+    }
+
+    fn note_mut(&mut self, id: u32) -> Option<&mut Note> {
+        self.notes.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn drag(&self, id: u32) {
+        if let Some(f) = self.note(id).and_then(|n| n.frame.as_ref()) {
+            f.drag();
+        }
+    }
+
+    fn geom_changed(&mut self) {
+        self.geom_timer.start(TimerMode::SingleShot, Duration::from_millis(1500), || {
+            with_app(|a| a.save_geoms());
+        });
+    }
+
+    fn save_geoms(&mut self) {
+        if self.hidden || self.notes.is_empty() {
+            return;
+        }
+        self.cfg.notes = self
+            .notes
+            .iter()
+            .map(|n| {
+                let w = n.ui.window();
+                let pos = w.position();
+                let size = w.size().to_logical(w.scale_factor());
+                WindowGeom { x: pos.x, y: pos.y, width: size.width, height: size.height }
+            })
+            .collect();
+        self.save_config();
+    }
+
+    // ---- fetching ------------------------------------------------------------------
+
+    fn visible_days(&self) -> Vec<NaiveDate> {
+        let mut days: Vec<NaiveDate> = self.notes.iter().map(|n| n.day).collect();
+        days.sort();
+        days.dedup();
+        days
+    }
+
+    fn kick_off(&mut self, reason: Reason) {
+        if !self.has_key {
+            return;
+        }
+        if self.calendar.is_none() {
+            self.send(Cmd::Calendars);
+            return;
+        }
+        for d in self.visible_days() {
+            self.ensure_day(d, reason);
+        }
+    }
+
+    fn ensure_day(&mut self, day: NaiveDate, reason: Reason) {
+        if !self.has_key || (self.paused && reason != Reason::Manual) {
+            return;
+        }
+        let Some(cal) = self.calendar.clone() else { return };
+        let ttl = match reason {
+            Reason::Navigate => FRESH_SECS,
+            Reason::Launch | Reason::Focus => 60,
+            Reason::Poll | Reason::AfterWrite | Reason::Manual => 0,
+        };
+        if ttl > 0 && self.cache.is_fresh(&cal, day, now_secs(), ttl) {
+            return;
+        }
+        if !self.in_flight.insert((cal.clone(), day)) {
+            return;
+        }
+        self.send(Cmd::FetchDay { calendar: cal, date: day, timezone: self.tz.clone() });
+        self.render_day(day);
+    }
+
+    fn schedule_refetch(&mut self, day: NaiveDate) {
+        self.refetch_days.insert(day);
+        self.refetch_timer.start(TimerMode::SingleShot, Duration::from_millis(1500), || {
+            with_app(|a| {
+                let days: Vec<_> = a.refetch_days.drain().collect();
+                for d in days {
+                    a.ensure_day(d, Reason::AfterWrite);
+                }
+            });
+        });
+    }
+
+    pub fn restart_poll_timer(&mut self) {
+        let mins = self.cfg.refresh_minutes.clamp(config::MIN_REFRESH, config::MAX_REFRESH);
+        self.poll_timer.start(TimerMode::Repeated, Duration::from_secs(u64::from(mins) * 60), || {
+            with_app(|a| a.poll());
+        });
+    }
+
+    fn poll(&mut self) {
+        if self.paused || self.hidden {
+            return;
+        }
+        for d in self.visible_days() {
+            self.ensure_day(d, Reason::Poll);
+        }
+    }
+
+    fn tick(&mut self) {
+        let t = today();
+        if t != self.last_today {
+            let old = self.last_today;
+            self.last_today = t;
+            for n in self.notes.iter_mut().filter(|n| n.day == old && n.detail.is_none()) {
+                n.day = t;
+            }
+            self.render_all();
+            self.kick_off(Reason::Navigate);
+        }
+    }
+
+    fn on_focus(&mut self, id: u32) {
+        if self.last_focus_refresh.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        self.last_focus_refresh = Some(Instant::now());
+        if let Some(day) = self.note(id).map(|n| n.day) {
+            self.ensure_day(day, Reason::Focus);
+        }
+    }
+
+    /// Tray "Refresh now": clears a 401/429 pause and refetches everything shown.
+    pub fn refresh_now(&mut self) {
+        self.paused = false;
+        if matches!(self.banner.as_ref().map(|b| &b.kind), Some(BannerKind::RateLimited | BannerKind::Info)) {
+            self.banner = None;
+        }
+        if self.calendar.is_none() || self.calendars.is_empty() {
+            self.send(Cmd::Calendars);
+        }
+        self.kick_off(Reason::Manual);
+        self.render_all();
+    }
+
+    // ---- worker events -------------------------------------------------------------
+
+    fn on_event(&mut self, ev: Ev) {
+        match ev {
+            Ev::Calendars(Ok(cals)) => {
+                self.cache.add_reads(today(), cals.len() as u64);
+                let default = cals.iter().find(|c| c.is_default).or(cals.first()).map(|c| c.id.clone());
+                self.cache.default_calendar = default.clone();
+                let chosen = self
+                    .cfg
+                    .calendar_id
+                    .clone()
+                    .filter(|id| cals.iter().any(|c| &c.id == id))
+                    .or(default);
+                let changed = chosen != self.calendar;
+                self.calendar = chosen;
+                self.calendars = cals;
+                self.clear_auth_banner();
+                self.save_cache();
+                crate::settings::calendars_loaded(self);
+                self.kick_off(if changed { Reason::Manual } else { Reason::Launch });
+                self.render_all();
+            }
+            Ev::Calendars(Err(e)) => self.api_error(e),
+            Ev::Day { calendar, date, result } => {
+                self.in_flight.remove(&(calendar.clone(), date));
+                match result {
+                    Ok(mut tasks) => {
+                        self.cache.add_reads(today(), tasks.len() as u64);
+                        if let Some(old) = self.cache.get(&calendar, date) {
+                            crate::cache::keep_order(&old.tasks, &mut tasks);
+                            // keep tasks created locally that Tweek hasn't confirmed yet
+                            tasks.extend(old.tasks.iter().filter(|t| t.id.starts_with("tmp-")).cloned());
+                        }
+                        self.cache.put(&calendar, date, tasks, now_secs());
+                        self.clear_auth_banner();
+                        if matches!(self.banner.as_ref().map(|b| &b.kind), Some(BannerKind::Info)) {
+                            self.banner = None;
+                            self.render_all();
+                        }
+                        self.save_cache();
+                        crate::settings::reads_changed(self);
+                    }
+                    Err(e) => self.api_error(e),
+                }
+                self.render_day(date);
+            }
+            Ev::Patched { ctx, result } => self.on_patched(ctx, result),
+            Ev::Created { calendar, date, tmp_id, result } => {
+                match result {
+                    Ok(id) => {
+                        if let Some(t) = self.cache.task_mut(&calendar, date, &tmp_id) {
+                            t.id = id;
+                        }
+                        self.schedule_refetch(date);
+                    }
+                    Err(e) => {
+                        self.cache.get_mut(&calendar, date).tasks.retain(|t| t.id != tmp_id);
+                        self.write_failed(e, "Couldn't add the task.");
+                    }
+                }
+                self.save_cache();
+                self.render_day(date);
+            }
+            Ev::Deleted { ctx, result } => {
+                match result {
+                    Ok(()) | Err(ApiError::NotFound) => self.schedule_refetch(ctx.date),
+                    Err(e) => {
+                        if let WriteKind::Delete { previous, index } = ctx.kind {
+                            let list = &mut self.cache.get_mut(&ctx.calendar, ctx.date).tasks;
+                            list.insert(index.min(list.len()), previous);
+                        }
+                        self.write_failed(e, "Couldn't delete the task. It's back.");
+                    }
+                }
+                self.save_cache();
+                self.render_day(ctx.date);
+            }
+        }
+    }
+
+    fn on_patched(&mut self, ctx: WriteCtx, result: api::Result<()>) {
+        match ctx.kind {
+            WriteKind::Done { new } => {
+                let entry = self.pending_done.get_mut(&ctx.task_id);
+                match result {
+                    Ok(()) => {
+                        if let Some(e) = entry {
+                            e.1 = e.1.saturating_sub(1);
+                            if e.1 == 0 {
+                                self.pending_done.remove(&ctx.task_id);
+                            }
+                        }
+                        if let Some(t) = self.cache.task_mut(&ctx.calendar, ctx.date, &ctx.task_id) {
+                            t.done = new;
+                        }
+                        self.schedule_refetch(ctx.date);
+                    }
+                    Err(e) => {
+                        self.pending_done.remove(&ctx.task_id);
+                        self.write_failed(e, "Couldn't update the task. Reverted.");
+                    }
+                }
+                self.render_day(ctx.date);
+            }
+            WriteKind::Edit { previous, moved_to } => {
+                match result {
+                    Ok(()) => {
+                        self.schedule_refetch(ctx.date);
+                        if let Some(d) = moved_to {
+                            self.schedule_refetch(d);
+                        }
+                    }
+                    Err(e) => {
+                        let target = moved_to.unwrap_or(ctx.date);
+                        let list = &mut self.cache.get_mut(&ctx.calendar, target).tasks;
+                        let pos = list.iter().position(|t| t.id == ctx.task_id);
+                        if let Some(p) = pos {
+                            list.remove(p);
+                        }
+                        let orig = &mut self.cache.get_mut(&ctx.calendar, ctx.date).tasks;
+                        orig.insert(pos.filter(|_| moved_to.is_none()).unwrap_or(orig.len()).min(orig.len()), previous);
+                        self.write_failed(e, "Couldn't save the task. Changes undone.");
+                    }
+                }
+                self.save_cache();
+                self.render_all();
+            }
+            WriteKind::Delete { .. } => {}
+        }
+    }
+
+    fn write_failed(&mut self, e: ApiError, fallback: &str) {
+        match e {
+            ApiError::Unauthorized | ApiError::RateLimited => self.api_error(e),
+            ApiError::Network(_) => self.set_banner(BannerKind::Info, &format!("{fallback} You're offline.")),
+            _ => self.set_banner(BannerKind::Info, fallback),
+        }
+    }
+
+    fn api_error(&mut self, e: ApiError) {
+        match e {
+            ApiError::NoKey => {}
+            ApiError::Unauthorized => {
+                self.paused = true;
+                self.set_banner(BannerKind::Unauthorized, &e.user_message());
+            }
+            ApiError::RateLimited => {
+                self.paused = true;
+                self.set_banner(BannerKind::RateLimited, &e.user_message());
+            }
+            other => self.set_banner(BannerKind::Info, &other.user_message()),
+        }
+    }
+
+    fn set_banner(&mut self, kind: BannerKind, text: &str) {
+        self.banner = Some(Banner { kind, text: text.to_string() });
+        self.render_all();
+    }
+
+    fn clear_auth_banner(&mut self) {
+        if matches!(self.banner.as_ref().map(|b| &b.kind), Some(BannerKind::Unauthorized | BannerKind::RateLimited)) {
+            self.banner = None;
+            self.render_all();
+        }
+    }
+
+    // ---- user actions --------------------------------------------------------------
+
+    fn shift_day(&mut self, id: u32, delta: i64) {
+        let Some(n) = self.note_mut(id) else { return };
+        n.day = if delta >= 0 {
+            n.day.checked_add_days(Days::new(delta as u64)).unwrap_or(n.day)
+        } else {
+            n.day.checked_sub_days(Days::new(delta.unsigned_abs())).unwrap_or(n.day)
+        };
+        let day = n.day;
+        self.render_note(id);
+        self.ensure_day(day, Reason::Navigate);
+    }
+
+    fn go_today(&mut self, id: u32) {
+        let Some(n) = self.note_mut(id) else { return };
+        n.day = today();
+        self.render_note(id);
+        self.ensure_day(today(), Reason::Navigate);
+    }
+
+    fn find_task(&self, day: NaiveDate, id: &str) -> Option<Task> {
+        let cal = self.calendar.as_ref()?;
+        self.cache.get(cal, day)?.tasks.iter().find(|t| t.id == id).cloned()
+    }
+
+    fn effective_done(&self, t: &Task) -> bool {
+        self.pending_done.get(&t.id).map(|p| p.0).unwrap_or(t.done)
+    }
+
+    fn toggle_task(&mut self, note_id: u32, task_id: &str) {
+        let (Some(day), Some(cal)) = (self.note(note_id).map(|n| n.day), self.calendar.clone()) else { return };
+        let Some(task) = self.find_task(day, task_id) else { return };
+        if task.id.starts_with("tmp-") {
+            return;
+        }
+        let new = !self.effective_done(&task);
+        let e = self.pending_done.entry(task.id.clone()).or_insert((new, 0));
+        e.0 = new;
+        e.1 += 1;
+        let changes = json!({ "done": new });
+        let update_type = api::update_type_for(&task, &changes);
+        self.send(Cmd::Patch {
+            id: task.id.clone(),
+            changes,
+            update_type,
+            ctx: WriteCtx { calendar: cal, date: day, task_id: task.id, kind: WriteKind::Done { new } },
+        });
+        self.render_day(day);
+    }
+
+    fn add_task(&mut self, note_id: u32, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let (Some(day), Some(cal)) = (self.note(note_id).map(|n| n.day), self.calendar.clone()) else {
+            self.set_banner(BannerKind::Info, "Still connecting to Tweek. Try again in a moment.");
+            return;
+        };
+        let tmp_id = format!("tmp-{}", self.next_tmp);
+        self.next_tmp += 1;
+        self.cache.get_mut(&cal, day).tasks.push(Task {
+            id: tmp_id.clone(),
+            text: text.to_string(),
+            date: Some(dates::ymd(day)),
+            ..Default::default()
+        });
+        self.send(Cmd::Create { calendar: cal, text: text.to_string(), date: day, tmp_id });
+        self.render_day(day);
+    }
+
+    fn submit_key(&mut self, key: &str) {
+        let key = key.trim();
+        if key.is_empty() {
+            return;
+        }
+        if let Err(e) = keystore::store(key) {
+            self.set_banner(BannerKind::Info, &format!("Couldn't save the key: {e}"));
+            return;
+        }
+        self.has_key = true;
+        self.show_key_prompt = false;
+        self.paused = false;
+        self.banner = None;
+        self.send(Cmd::SetKey(Some(key.to_string())));
+        self.send(Cmd::Calendars);
+        self.render_all();
+    }
+
+    pub fn set_key(&mut self, key: Option<String>) {
+        match key {
+            Some(k) => self.submit_key(&k),
+            None => {
+                let _ = keystore::clear();
+                self.has_key = false;
+                self.send(Cmd::SetKey(None));
+                self.render_all();
+            }
+        }
+    }
+
+    fn banner_clicked(&mut self) {
+        match self.banner.as_ref().map(|b| b.kind.clone()) {
+            Some(BannerKind::Unauthorized) => {
+                self.show_key_prompt = true;
+                self.banner = None;
+            }
+            Some(BannerKind::RateLimited) => {
+                self.refresh_now();
+                return;
+            }
+            _ => self.banner = None,
+        }
+        self.render_all();
+    }
+
+    // ---- detail panel --------------------------------------------------------------
+
+    /// Click on a task: open the Tweek desktop app at that task's day. Tweek has no
+    /// per-task link; `tweek://widget/open?date=` (its widget link) opens that day's week.
+    /// Without the desktop app, fall back to the in-widget editor.
+    fn open_task(&mut self, note_id: u32, task_id: &str) {
+        let Some(day) = self.note(note_id).map(|n| n.day) else { return };
+        if !open_tweek_at(day) {
+            self.edit_task(note_id, task_id);
+        }
+    }
+
+    fn edit_task(&mut self, note_id: u32, task_id: &str) {
+        let Some(day) = self.note(note_id).map(|n| n.day) else { return };
+        let Some(task) = self.find_task(day, task_id) else { return };
+        if task.id.starts_with("tmp-") {
+            return;
+        }
+        let done = self.effective_done(&task);
+        let Some(n) = self.note_mut(note_id) else { return };
+        n.detail = Some(Detail { task_id: task.id.clone(), day, new_day: day });
+        let ui = &n.ui;
+        ui.set_detail_text(task.text.clone().into());
+        ui.set_detail_note(task.note.clone().unwrap_or_default().into());
+        ui.set_detail_done(done);
+        ui.set_detail_recurring(task.is_recurring());
+        ui.set_detail_confirm_delete(false);
+        self.render_note(note_id);
+    }
+
+    fn detail_shift(&mut self, note_id: u32, delta: i32) {
+        let Some(n) = self.note_mut(note_id) else { return };
+        if let Some(d) = n.detail.as_mut() {
+            let next = if delta >= 0 {
+                d.new_day.checked_add_days(Days::new(delta as u64))
+            } else {
+                d.new_day.checked_sub_days(Days::new(delta.unsigned_abs() as u64))
+            };
+            d.new_day = next.unwrap_or(d.new_day);
+        }
+        self.render_note(note_id);
+    }
+
+    fn close_detail(&mut self, note_id: u32) {
+        if let Some(n) = self.note_mut(note_id) {
+            n.detail = None;
+        }
+        self.render_note(note_id);
+    }
+
+    /// Save edits from the detail panel (also used by the back arrow, so edits aren't lost).
+    fn detail_save(&mut self, note_id: u32) {
+        let Some(n) = self.note(note_id) else { return };
+        let Some(d) = n.detail.as_ref() else { return };
+        let (task_id, day, new_day) = (d.task_id.clone(), d.day, d.new_day);
+        let (text, note, done) = (
+            n.ui.get_detail_text().trim().to_string(),
+            n.ui.get_detail_note().to_string(),
+            n.ui.get_detail_done(),
+        );
+        let Some(cal) = self.calendar.clone() else { return };
+        let Some(task) = self.find_task(day, &task_id) else {
+            self.close_detail(note_id);
+            return;
+        };
+
+        let mut changes = Map::new();
+        if !text.is_empty() && text != task.text {
+            changes.insert("text".into(), json!(text));
+        }
+        if note.trim_end() != task.note.clone().unwrap_or_default().trim_end() {
+            changes.insert("note".into(), json!(note));
+        }
+        if done != self.effective_done(&task) {
+            changes.insert("done".into(), json!(done));
+        }
+        if new_day != day {
+            changes.insert("date".into(), json!(dates::ymd(new_day)));
+        }
+        self.close_detail(note_id);
+        if changes.is_empty() {
+            return;
+        }
+
+        // optimistic local update
+        let previous = task.clone();
+        let mut updated = task.clone();
+        if let Some(Value::String(t)) = changes.get("text") {
+            updated.text = t.clone();
+        }
+        if let Some(Value::String(nt)) = changes.get("note") {
+            updated.note = Some(nt.clone());
+        }
+        if let Some(Value::Bool(b)) = changes.get("done") {
+            updated.done = *b;
+            self.pending_done.remove(&task.id);
+        }
+        let moved_to = (new_day != day).then_some(new_day);
+        let list = &mut self.cache.get_mut(&cal, day).tasks;
+        if let Some(pos) = list.iter().position(|t| t.id == task.id) {
+            if moved_to.is_some() {
+                list.remove(pos);
+            } else {
+                list[pos] = updated.clone();
+            }
+        }
+        if let Some(d) = moved_to {
+            updated.date = Some(dates::ymd(d));
+            self.cache.get_mut(&cal, d).tasks.push(updated);
+        }
+
+        let changes = Value::Object(changes);
+        let update_type = api::update_type_for(&task, &changes);
+        self.send(Cmd::Patch {
+            id: task.id.clone(),
+            changes,
+            update_type,
+            ctx: WriteCtx { calendar: cal, date: day, task_id: task.id, kind: WriteKind::Edit { previous, moved_to } },
+        });
+        self.render_all();
+    }
+
+    fn detail_delete(&mut self, note_id: u32) {
+        let Some(d) = self.note(note_id).and_then(|n| n.detail.as_ref()) else { return };
+        let (task_id, day) = (d.task_id.clone(), d.day);
+        let Some(cal) = self.calendar.clone() else { return };
+        let list = &mut self.cache.get_mut(&cal, day).tasks;
+        let Some(index) = list.iter().position(|t| t.id == task_id) else { return };
+        let previous = list.remove(index);
+        let update_type = previous.is_recurring().then_some(UpdateType::OnlyThis);
+        self.close_detail(note_id);
+        self.send(Cmd::Delete {
+            id: task_id.clone(),
+            update_type,
+            ctx: WriteCtx { calendar: cal, date: day, task_id, kind: WriteKind::Delete { previous, index } },
+        });
+        self.render_day(day);
+    }
+
+    // ---- rendering -----------------------------------------------------------------
+
+    fn render_all(&self) {
+        for n in &self.notes {
+            self.render(n);
+        }
+    }
+
+    fn render_day(&self, day: NaiveDate) {
+        for n in self.notes.iter().filter(|n| n.day == day || n.detail.as_ref().is_some_and(|d| d.new_day == day)) {
+            self.render(n);
+        }
+    }
+
+    fn render_note(&self, id: u32) {
+        if let Some(n) = self.note(id) {
+            self.render(n);
+        }
+    }
+
+    fn rows_for(&self, day: NaiveDate) -> Vec<TaskRow> {
+        let Some(entry) = self.calendar.as_ref().and_then(|c| self.cache.get(c, day)) else {
+            return Vec::new();
+        };
+        let ymd = dates::ymd(day);
+        entry
+            .tasks
+            .iter()
+            .filter(|t| !t.is_deleted() && t.date.as_deref().is_none_or(|d| d == ymd))
+            .map(|t| {
+                let color = t.color.as_deref().and_then(builtin_color);
+                TaskRow {
+                    id: t.id.clone().into(),
+                    text: t.text.clone().into(),
+                    done: self.effective_done(t),
+                    has_note: t.has_note(),
+                    pending: t.id.starts_with("tmp-"),
+                    has_color: color.is_some(),
+                    color: Color::from_argb_encoded(0xFF00_0000 | color.unwrap_or(0)),
+                }
+            })
+            .collect()
+    }
+
+    fn render(&self, n: &Note) {
+        let ui = &n.ui;
+        let (date, weekday) = dates::header_labels(n.day);
+        ui.set_date_label(date.into());
+        ui.set_weekday_label(weekday.into());
+        ui.set_is_today(n.day == today());
+        ui.set_needs_key(!self.has_key || self.show_key_prompt);
+        ui.set_banner_text(self.banner.as_ref().map(|b| b.text.clone()).unwrap_or_default().into());
+        ui.set_tasks(ModelRc::new(VecModel::from(self.rows_for(n.day))));
+
+        let cached = self.calendar.as_ref().and_then(|c| self.cache.get(c, n.day));
+        let loading = self.calendar.as_ref().is_some_and(|c| self.in_flight.contains(&(c.clone(), n.day)));
+        let status = if self.has_key && cached.is_none_or(|e| e.fetched_at == 0) && (loading || self.calendar.is_none()) {
+            "loading…"
+        } else {
+            ""
+        };
+        ui.set_status_text(status.into());
+
+        ui.set_detail_open(n.detail.is_some());
+        if let Some(d) = &n.detail {
+            let (dl, wl) = dates::header_labels(d.new_day);
+            ui.set_detail_date_label(dl.into());
+            ui.set_detail_weekday_label(wl.into());
+        }
+    }
+
+    // ---- accessors for tray / settings ---------------------------------------------
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn calendars(&self) -> &[Calendar] {
+        &self.calendars
+    }
+
+    pub fn reads_today(&self) -> u64 {
+        self.cache.reads_today(today())
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.has_key
+    }
+
+    pub fn note_count(&self) -> usize {
+        self.notes.len()
+    }
+
+    pub fn load_calendars(&self) {
+        if self.has_key {
+            self.send(Cmd::Calendars);
+        }
+    }
+
+    pub fn apply_settings(&mut self, mut new: Config) {
+        new.normalize();
+        let theme_changed = new.theme != self.cfg.theme;
+        let refresh_changed = new.refresh_minutes != self.cfg.refresh_minutes;
+        let cal_changed = new.calendar_id != self.cfg.calendar_id;
+        new.notes = self.cfg.notes.clone();
+        self.cfg = new;
+        self.save_config();
+        if theme_changed {
+            let dark = self.cfg.theme == ThemeMode::Dark;
+            for n in &self.notes {
+                n.ui.global::<Theme>().set_dark(dark);
+                crate::win32::set_border(n.ui.window(), dark);
+            }
+        }
+        if refresh_changed {
+            self.restart_poll_timer();
+        }
+        if cal_changed {
+            self.calendar = self.cfg.calendar_id.clone().or_else(|| self.cache.default_calendar.clone());
+            for n in self.notes.iter_mut() {
+                n.detail = None;
+            }
+            self.render_all();
+            self.kick_off(Reason::Navigate);
+        }
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if hidden == self.hidden {
+            return;
+        }
+        if hidden {
+            self.save_geoms();
+        }
+        self.hidden = hidden;
+        for n in self.notes.iter_mut() {
+            if hidden {
+                let _ = n.ui.hide();
+            } else {
+                let _ = n.ui.show();
+                if n.frame.is_none() {
+                    n.frame = n.ui.as_weak().setup_borderless().ok();
+                }
+                crate::win32::make_tool_window(n.ui.window());
+                crate::win32::set_border(n.ui.window(), self.cfg.theme == ThemeMode::Dark);
+            }
+        }
+        if !hidden {
+            self.kick_off(Reason::Focus);
+        }
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn set_launch_at_startup(&mut self, on: bool) {
+        self.cfg.launch_at_startup = on;
+        self.save_config();
+    }
+
+    pub fn close_note(&mut self, id: u32) {
+        if self.notes.len() <= 1 {
+            self.set_hidden(true);
+            later(|_| crate::tray::refresh_labels());
+            return;
+        }
+        if let Some(pos) = self.notes.iter().position(|n| n.id == id) {
+            let n = self.notes.remove(pos);
+            let _ = n.ui.hide();
+            self.save_geoms();
+        }
+        later(|_| crate::tray::refresh_labels());
+    }
+
+    pub fn new_note(&mut self) {
+        if self.hidden {
+            self.set_hidden(false);
+        }
+        self.open_note(None);
+        self.save_geoms();
+        self.kick_off(Reason::Navigate);
+    }
+}
+
+/// Open the Tweek desktop app at `day` (or tweek.so in the browser if the app isn't
+/// installed). Returns false only if nothing could be opened.
+pub fn open_tweek_at(day: NaiveDate) -> bool {
+    if crate::win32::tweek_app_installed() {
+        if open::that(format!("tweek://widget/open?date={}", dates::ymd(day))).is_ok() {
+            return true;
+        }
+    }
+    open::that("https://tweek.so").is_ok()
+}
+
+fn wire_note(ui: &NoteWindow, id: u32) {
+    ui.on_drag(move || {
+        with_app(|a| a.drag(id));
+    });
+    ui.on_prev_day(move || {
+        with_app(|a| a.shift_day(id, -1));
+    });
+    ui.on_next_day(move || {
+        with_app(|a| a.shift_day(id, 1));
+    });
+    ui.on_go_today(move || {
+        with_app(|a| a.go_today(id));
+    });
+    ui.on_toggle_task(move |task| {
+        with_app(|a| a.toggle_task(id, &task));
+    });
+    ui.on_open_task(move |task| {
+        with_app(|a| a.open_task(id, &task));
+    });
+    ui.on_open_settings(|| crate::settings::open());
+    ui.on_edit_task(move |task| {
+        with_app(|a| a.edit_task(id, &task));
+    });
+    ui.on_add_task(move |text| {
+        with_app(|a| a.add_task(id, &text));
+    });
+    ui.on_submit_key(move |key| {
+        with_app(|a| a.submit_key(&key));
+    });
+    ui.on_open_help(|| {
+        let _ = open::that("https://tweek.so");
+    });
+    ui.on_banner_clicked(move || {
+        with_app(|a| a.banner_clicked());
+    });
+    ui.on_dismiss_banner(move || {
+        with_app(|a| {
+            a.banner = None;
+            a.render_all();
+        });
+    });
+    ui.on_detail_back(move || {
+        with_app(|a| a.detail_save(id));
+    });
+    ui.on_detail_save(move || {
+        with_app(|a| a.detail_save(id));
+    });
+    ui.on_detail_shift_date(move |n| {
+        with_app(|a| a.detail_shift(id, n));
+    });
+    ui.on_detail_delete(move || {
+        with_app(|a| a.detail_delete(id));
+    });
+    ui.on_detail_open_tweek(move || {
+        with_app(|a| {
+            let day = a.note(id).and_then(|n| n.detail.as_ref()).map(|d| d.day).unwrap_or_else(today);
+            a.detail_save(id);
+            open_tweek_at(day);
+        });
+    });
+    ui.on_close_note(move || {
+        with_app(|a| a.close_note(id));
+    });
+}

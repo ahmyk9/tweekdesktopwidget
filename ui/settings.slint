@@ -1,0 +1,214 @@
+import { ComboBox, Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { CheckCircle, TextButton, Field } from "widgets.slint";
+
+component Label inherits Text {
+    color: Theme.subtle;
+    font-size: 12.5px;
+    font-weight: 500;
+}
+
+component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked;
+    height: 32px;
+    min-width: t.preferred-width + 28px;
+    border-radius: 16px;
+    background: root.selected ? Theme.fg : ta.has-hover ? Theme.hover : transparent;
+    border-width: root.selected ? 0px : 1.5px;
+    border-color: Theme.outline;
+    t := Text {
+        text: root.text;
+        font-size: 14px;
+        font-weight: 500;
+        color: root.selected ? Theme.bg : Theme.fg;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component RoundIcon inherits Rectangle {
+    in property <string> commands;
+    callback clicked;
+    width: 32px;
+    height: 32px;
+    border-radius: 16px;
+    border-width: 1.5px;
+    border-color: ta.has-hover ? Theme.fg : Theme.outline;
+    background: ta.pressed ? Theme.pressed : ta.has-hover ? Theme.hover : transparent;
+    Path {
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: Theme.fg;
+        stroke-width: 1.6px;
+        fill: transparent;
+        commands: root.commands;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    no-frame: true;
+    always-on-top: false;
+    title: "Tweek Notes settings";
+    icon: @image-url("../assets/icon.png");
+    background: Theme.bg;
+    default-font-family: Theme.body-font;
+    width: 380px;
+    height: 560px;
+
+    in property <bool> has-key;
+    in property <[string]> calendars: ["Default calendar"];
+    in-out property <int> calendar-index;
+    in-out property <int> refresh-minutes: 10;
+    in-out property <bool> dark: true;
+    in-out property <bool> launch-at-startup;
+    in property <string> reads-today: "0";
+    in property <string> key-status;
+
+    callback drag();
+    callback close();
+    callback save-key(string);
+    callback remove-key();
+    callback save();
+
+    init => {
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    VerticalLayout {
+        // header
+        Rectangle {
+            height: 70px;
+            TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        root.drag();
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 18px;
+                padding-top: 18px;
+                padding-bottom: 12px;
+                Text {
+                    text: "settings";
+                    font-family: Theme.display-font;
+                    font-weight: 700;
+                    font-size: 30px;
+                    letter-spacing: -0.6px;
+                    color: Theme.fg;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    RoundIcon {
+                        commands: "M 1.5 1.5 L 8.5 8.5 M 8.5 1.5 L 1.5 8.5";
+                        clicked => { root.close(); }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-bottom: 20px;
+            spacing: 8px;
+            vertical-stretch: 1;
+
+            Label { text: "Tweek API key"; }
+            key := Field {
+                placeholder: root.has-key ? "•••••••• saved. Paste a new key to replace it" : "paste API key";
+                password: true;
+                font-size: 13.5px;
+                accepted(t) => { root.save-key(t); self.text = ""; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                TextButton { text: "save key"; clicked => { root.save-key(key.text); key.text = ""; } }
+                if root.has-key: TextButton { text: "remove key"; destructive: true; clicked => { root.remove-key(); } }
+            }
+            if root.key-status != "": Text { text: root.key-status; color: Theme.faint; font-size: 12px; }
+
+            Rectangle { height: 8px; }
+            Label { text: "Calendar"; }
+            ComboBox {
+                model: root.calendars;
+                current-index <=> root.calendar-index;
+            }
+
+            Rectangle { height: 8px; }
+            Label { text: "Refresh every"; }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                RoundIcon {
+                    commands: "M 1.5 5 L 8.5 5";
+                    clicked => { root.refresh-minutes = max(5, root.refresh-minutes - 5); }
+                }
+                Text {
+                    text: root.refresh-minutes + " min";
+                    color: Theme.fg;
+                    font-size: 15px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    min-width: 64px;
+                }
+                RoundIcon {
+                    commands: "M 1.5 5 L 8.5 5 M 5 1.5 L 5 8.5";
+                    clicked => { root.refresh-minutes = min(60, root.refresh-minutes + 5); }
+                }
+            }
+
+            Rectangle { height: 8px; }
+            Label { text: "Theme"; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Segment { text: "dark"; selected: root.dark; clicked => { root.dark = true; } }
+                Segment { text: "light"; selected: !root.dark; clicked => { root.dark = false; } }
+            }
+
+            Rectangle { height: 8px; }
+            HorizontalLayout {
+                spacing: 6px;
+                CheckCircle {
+                    checked: root.launch-at-startup;
+                    toggled => { root.launch-at-startup = !root.launch-at-startup; }
+                }
+                Text {
+                    text: "Launch at startup";
+                    color: Theme.fg;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                Text {
+                    text: "API reads today (estimated): " + root.reads-today;
+                    color: Theme.faint;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                TextButton { text: "save"; primary: true; clicked => { root.save(); } }
+            }
+        }
+    }
+}
