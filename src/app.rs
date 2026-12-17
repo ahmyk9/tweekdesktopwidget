@@ -17,10 +17,13 @@ use crate::config::{self, Config, MAX_NOTES, TaskPrefs, ThemeMode, WindowGeom};
 use crate::dates::{self, someday, today};
 use crate::keystore;
 use crate::model::{Calendar, Task, UpdateType, builtin_color, contrast_text, parse_hex};
+use crate::local_tasks::LocalTasks;
 use crate::tweek_local::LocalTweek;
 
 /// "Move uncompleted tasks" looks this many days back.
 const CARRY_DAYS: u64 = 7;
+/// After a write, how long the API's answer for that day wins over the local data.
+const WRITE_HOLD: Duration = Duration::from_secs(20);
 /// The past week is refetched at most this often (it rarely changes).
 const CARRY_TTL: i64 = 60 * 60;
 use crate::worker::{self, Cmd, Ev, WriteCtx, WriteKind};
@@ -124,6 +127,11 @@ pub struct App {
     local: Option<LocalTweek>,
     local_reading: bool,
     last_local_read: Option<Instant>,
+    /// Tasks read from the Tweek desktop app's local data: shown instead of API
+    /// fetches while the app runs (it keeps that data in sync).
+    local_tasks: Option<std::sync::Arc<LocalTasks>>,
+    /// Days we just wrote to: the API's answer is shown until Tweek has synced.
+    write_hold: HashMap<NaiveDate, Instant>,
     carry_in_flight: bool,
     colors_loaded: bool,
     last_live: Option<Instant>,
@@ -166,6 +174,8 @@ pub fn start(tx: worker::Sender) {
         local: None,
         local_reading: false,
         last_local_read: None,
+        local_tasks: None,
+        write_hold: HashMap::new(),
         carry_in_flight: false,
         colors_loaded: false,
         last_live: None,
@@ -218,6 +228,8 @@ pub fn shutdown() {
 
 impl App {
     fn send(&self, cmd: Cmd) {
+        #[cfg(debug_assertions)]
+        eprintln!("[api] {}", format!("{cmd:?}").split([' ', '{', '(']).next().unwrap_or_default());
         let _ = self.tx.send(cmd);
     }
 
@@ -344,6 +356,24 @@ impl App {
     }
 
     fn ensure_day(&mut self, day: NaiveDate, reason: Reason) {
+        if reason != Reason::AfterWrite && self.local_source().is_some() {
+            if self.apply_local(day) {
+                self.save_cache();
+            }
+            if matches!(reason, Reason::Manual | Reason::Live) {
+                self.refresh_local(true);
+            }
+            self.render_day(day);
+            return;
+        }
+        // first local read still running: it fills the day, or falls back to the API
+        if self.local_tasks.is_none()
+            && self.local_reading
+            && !matches!(reason, Reason::Manual | Reason::AfterWrite)
+            && crate::win32::tweek_app_running()
+        {
+            return;
+        }
         if !self.has_key || (self.paused && reason != Reason::Manual) {
             return;
         }
@@ -366,6 +396,7 @@ impl App {
     }
 
     fn schedule_refetch(&mut self, day: NaiveDate) {
+        self.write_hold.insert(day, Instant::now());
         self.refetch_days.insert(day);
         self.refetch_timer.start(TimerMode::SingleShot, Duration::from_millis(1500), || {
             with_app(|a| {
@@ -442,8 +473,9 @@ impl App {
     /// The Tweek app saved a task change: refresh order and the shown days right away,
     /// at most once every few seconds, so a burst of edits costs one fetch.
     pub fn tweek_changed(&mut self) {
-        const GAP: Duration = Duration::from_secs(8);
-        let wait = self.last_live.map(|t| GAP.saturating_sub(t.elapsed())).unwrap_or_default();
+        // local reads cost nothing; API reads count against the monthly quota
+        let gap = if self.local_tasks.is_some() { Duration::from_millis(500) } else { Duration::from_secs(8) };
+        let wait = self.last_live.map(|t| gap.saturating_sub(t.elapsed())).unwrap_or_default();
         if !wait.is_zero() {
             self.live_timer.start(TimerMode::SingleShot, wait, || {
                 with_app(|a| a.tweek_changed());
@@ -451,6 +483,11 @@ impl App {
             return;
         }
         self.last_live = Some(Instant::now());
+        if self.local_tasks.is_some() {
+            // the fresh read shows itself when it lands (local_loaded)
+            self.refresh_local(true);
+            return;
+        }
         self.refresh_local(true);
         if self.hidden {
             return;
@@ -458,6 +495,33 @@ impl App {
         for d in self.visible_days() {
             self.ensure_day(d, Reason::Live);
         }
+    }
+
+    /// The local task data, when it can stand in for the API: the Tweek app is
+    /// running (so its copy is current) and holds the calendar shown.
+    fn local_source(&self) -> Option<std::sync::Arc<LocalTasks>> {
+        let lt = self.local_tasks.clone()?;
+        let cal = self.calendar.as_deref()?;
+        (lt.has_calendar(cal) && crate::win32::tweek_app_running()).then_some(lt)
+    }
+
+    /// Put a day from the local data into the cache. Returns whether it changed.
+    fn apply_local(&mut self, day: NaiveDate) -> bool {
+        let (Some(lt), Some(cal)) = (self.local_source(), self.calendar.clone()) else { return false };
+        if self.write_hold.get(&day).is_some_and(|t| t.elapsed() < WRITE_HOLD) {
+            return false;
+        }
+        let mut tasks = lt.day(&cal, day);
+        if let Some(old) = self.cache.get(&cal, day) {
+            crate::cache::keep_order(&old.tasks, &mut tasks);
+            tasks.extend(old.tasks.iter().filter(|t| t.id.starts_with("tmp-")).cloned());
+            if old.tasks == tasks {
+                self.cache.put(&cal, day, tasks, now_secs());
+                return false;
+            }
+        }
+        self.cache.put(&cal, day, tasks, now_secs());
+        true
     }
 
     fn refresh_local(&mut self, force: bool) {
@@ -472,15 +536,40 @@ impl App {
         ids.sort();
         ids.dedup();
         std::thread::spawn(move || {
-            let found = crate::tweek_local::read(&ids);
+            let tasks = crate::tweek_local::data_dir().and_then(|d| LocalTasks::load(&d)).map(std::sync::Arc::new);
+            let mut found = crate::tweek_local::read(&ids);
+            if let (Some(f), Some(t)) = (found.as_mut(), tasks.as_ref()) {
+                f.order = t.order.clone();
+            }
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| a.local_loaded(found));
+                with_app(|a| a.local_loaded(found, tasks));
             });
         });
     }
 
-    fn local_loaded(&mut self, found: Option<LocalTweek>) {
+    fn local_loaded(&mut self, found: Option<LocalTweek>, tasks: Option<std::sync::Arc<LocalTasks>>) {
         self.local_reading = false;
+        #[cfg(debug_assertions)]
+        eprintln!("[local] loaded tasks={} tweek running={}", tasks.is_some(), crate::win32::tweek_app_running());
+        self.local_tasks = tasks;
+        self.write_hold.retain(|_, t| t.elapsed() < WRITE_HOLD);
+        if self.local_source().is_some() {
+            let mut days = self.visible_days();
+            days.extend(self.carry_days());
+            let mut changed = false;
+            for d in days {
+                changed |= self.apply_local(d);
+            }
+            if changed {
+                self.save_cache();
+                if found == self.local {
+                    self.render_all();
+                }
+            }
+        } else if self.has_key && !self.hidden {
+            // no usable local data: make sure the API covers what's shown
+            self.kick_off(Reason::Launch);
+        }
         if found == self.local {
             return;
         }
@@ -537,6 +626,17 @@ impl App {
         }
         let Some(cal) = self.calendar.clone() else { return };
         let days = self.carry_days();
+        if self.local_source().is_some() {
+            let mut changed = false;
+            for d in &days {
+                changed |= self.apply_local(*d);
+            }
+            if changed {
+                self.save_cache();
+                self.render_day(today());
+            }
+            return;
+        }
         let ttl = if reason == Reason::Manual { 0 } else { CARRY_TTL };
         let now = now_secs();
         if ttl > 0 && days.iter().all(|d| self.cache.is_fresh(&cal, *d, now, ttl)) {

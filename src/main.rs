@@ -7,6 +7,8 @@ mod cache;
 mod config;
 mod dates;
 mod keystore;
+mod leveldb;
+mod local_tasks;
 mod model;
 mod settings;
 mod tray;
