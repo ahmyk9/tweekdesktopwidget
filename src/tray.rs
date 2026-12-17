@@ -12,7 +12,6 @@ const ICON_RGBA: &[u8] = include_bytes!("../assets/tray32.rgba");
 struct Tray {
     _icon: TrayIcon,
     show_hide: MenuItem,
-    new_note: MenuItem,
     refresh: MenuItem,
     settings: MenuItem,
     startup: CheckMenuItem,
@@ -25,7 +24,6 @@ thread_local! {
 
 pub fn install() -> Result<(), String> {
     let show_hide = MenuItem::new("Hide notes", true, None);
-    let new_note = MenuItem::new("New note", true, None);
     let refresh = MenuItem::new("Refresh now", true, None);
     let settings = MenuItem::new("Settings…", true, None);
     let startup = CheckMenuItem::new("Launch at startup", true, crate::autostart::is_enabled(), None);
@@ -34,7 +32,6 @@ pub fn install() -> Result<(), String> {
     let menu = Menu::new();
     menu.append_items(&[
         &show_hide,
-        &new_note,
         &PredefinedMenuItem::separator(),
         &refresh,
         &settings,
@@ -67,19 +64,18 @@ pub fn install() -> Result<(), String> {
     }));
 
     TRAY.with(|t| {
-        *t.borrow_mut() = Some(Tray { _icon: tray, show_hide, new_note, refresh, settings, startup, quit })
+        *t.borrow_mut() = Some(Tray { _icon: tray, show_hide, refresh, settings, startup, quit })
     });
     refresh_labels();
     Ok(())
 }
 
-/// Keep menu text in step with the app (hidden state, note count, startup flag).
+/// Keep menu text in step with the app (hidden state, startup flag).
 pub fn refresh_labels() {
-    let (hidden, notes) = with_app(|a| (a.is_hidden(), a.note_count())).unwrap_or((false, 1));
+    let hidden = with_app(|a| a.is_hidden()).unwrap_or(false);
     TRAY.with(|t| {
         if let Some(t) = t.borrow().as_ref() {
             t.show_hide.set_text(if hidden { "Show notes" } else { "Hide notes" });
-            t.new_note.set_enabled(notes < crate::config::MAX_NOTES);
             t.startup.set_checked(crate::autostart::is_enabled());
         }
     });
@@ -89,7 +85,6 @@ fn on_menu(id: MenuId) {
     #[derive(PartialEq)]
     enum Action {
         ShowHide,
-        NewNote,
         Refresh,
         Settings,
         Startup,
@@ -101,8 +96,6 @@ fn on_menu(id: MenuId) {
         let Some(t) = t.as_ref() else { return Action::None };
         if id == *t.show_hide.id() {
             Action::ShowHide
-        } else if id == *t.new_note.id() {
-            Action::NewNote
         } else if id == *t.refresh.id() {
             Action::Refresh
         } else if id == *t.settings.id() {
@@ -118,9 +111,6 @@ fn on_menu(id: MenuId) {
     match action {
         Action::ShowHide => {
             with_app(|a| a.set_hidden(!a.is_hidden()));
-        }
-        Action::NewNote => {
-            with_app(|a| a.new_note());
         }
         Action::Refresh => {
             with_app(|a| a.refresh_now());

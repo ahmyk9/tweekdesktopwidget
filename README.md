@@ -39,7 +39,7 @@ The key is saved in Windows Credential Manager on your PC and is only ever sent 
 | Click the date | Jump back to today |
 | ⚙ gear | Change the API key, theme, refresh interval and launch at startup |
 | Drag the header / edges | Move or resize the note |
-| Tray icon | Show/hide notes, add a note (up to 3), refresh, quit |
+| Tray icon | Show/hide the note, refresh, settings, quit |
 
 ## Follows your Tweek settings
 

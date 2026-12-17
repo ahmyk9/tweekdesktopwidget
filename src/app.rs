@@ -1239,9 +1239,6 @@ impl App {
         self.has_key
     }
 
-    pub fn note_count(&self) -> usize {
-        self.notes.len()
-    }
 
     pub fn load_calendars(&self) {
         if self.has_key {
@@ -1328,15 +1325,6 @@ impl App {
             self.save_geoms();
         }
         later(|_| crate::tray::refresh_labels());
-    }
-
-    pub fn new_note(&mut self) {
-        if self.hidden {
-            self.set_hidden(false);
-        }
-        self.open_note(None);
-        self.save_geoms();
-        self.kick_off(Reason::Navigate);
     }
 }
 

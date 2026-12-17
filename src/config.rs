@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MIN_REFRESH: u32 = 5;
 pub const MAX_REFRESH: u32 = 60;
-pub const MAX_NOTES: usize = 3;
+/// One note: the widget never opens a second window.
+pub const MAX_NOTES: usize = 1;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -115,6 +116,14 @@ pub fn cache_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_configs_with_several_notes_load_one() {
+        let g = WindowGeom { x: 10, y: 20, width: 380.0, height: 420.0 };
+        let mut c = Config { notes: vec![g, g, g], ..Config::default() };
+        c.normalize();
+        assert_eq!(c.notes.len(), 1);
+    }
 
     #[test]
     fn defaults_and_clamping() {
