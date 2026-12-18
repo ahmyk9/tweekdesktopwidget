@@ -24,6 +24,12 @@ fn main() {
 
     slint::BackendSelector::new()
         .backend_name("winit".into())
+        // no taskbar button for any of our windows, from the moment they're created
+        // (the note opens before the event loop runs, when its window doesn't exist yet)
+        .with_winit_window_attributes_hook(|attrs| {
+            use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+            attrs.with_skip_taskbar(true)
+        })
         .select()
         .expect("winit backend");
 
