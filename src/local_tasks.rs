@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc, Weekday};
 use serde_json::Value;
 
 use crate::dates::{parse_ymd, someday};
@@ -22,6 +22,9 @@ pub struct LocalTasks {
     cals: HashMap<String, Cal>,
     /// Task id -> (sortGroupIndex, sortIndex), the order the Tweek app shows.
     pub order: HashMap<String, (i64, i64)>,
+    /// Ids Tweek reports deleted: also used to skip computed occurrences that were
+    /// deleted elsewhere before this cache ever stored them.
+    gone: HashSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -45,29 +48,84 @@ impl LocalTasks {
     pub fn load(dir: &Path) -> Option<LocalTasks> {
         let db = crate::leveldb::read_db(dir)?;
         let mut docs: Vec<(String, serde_json::Map<String, Value>)> = Vec::new();
+        let mut gone = Gone::new();
+        // task id -> latest "upserted" change (created, edited or restored)
+        let mut alive: HashMap<String, DateTime<Utc>> = HashMap::new();
         for raw in db.values() {
-            // only Firestore remote documents of the todos collection
-            if !raw.windows(5).any(|w| w == b"todos") {
+            // only Firestore remote documents of the collections we read
+            let has = |s: &[u8]| raw.windows(s.len()).any(|w| w == s);
+            if !has(b"todos") && !has(b"taskChanges") && !has(b"taskDeletions") {
                 continue;
             }
             let Some(v) = crate::leveldb::decode_value(raw) else { continue };
-            if v.get("collectionGroup").and_then(Value::as_str) != Some("todos") {
-                continue;
-            }
+            let group = v.get("collectionGroup").and_then(Value::as_str).unwrap_or_default();
             let (Some(id), Some(fields)) = (v.get("documentId").and_then(Value::as_str), v.pointer("/document/fields"))
             else {
                 continue;
             };
             let plain = crate::leveldb::firestore_plain(&serde_json::json!({ "mapValue": { "fields": fields } }));
-            if let Value::Object(m) = plain {
-                docs.push((id.to_string(), m));
+            match group {
+                "todos" => {
+                    if let Value::Object(m) = plain {
+                        docs.push((id.to_string(), m));
+                    }
+                }
+                // one document per task (named after it), with its latest change: a task
+                // deleted on another device often shows up only here, while its own cached
+                // document stays behind looking alive
+                "taskChanges" => {
+                    let Some(task) = plain.get("todoId").and_then(Value::as_str) else { continue };
+                    match plain.get("state").and_then(Value::as_str) {
+                        Some("deleted") => note_gone(&mut gone, task, plain.get("changedAt")),
+                        Some("upserted") => {
+                            if let Some(at) = plain.get("changedAt").and_then(timestamp) {
+                                let slot = alive.entry(task.to_string()).or_insert(at);
+                                *slot = (*slot).max(at);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // the deletion log: the tasks (and series) one delete removed
+                "taskDeletions" => {
+                    let at = plain.get("deletedAt");
+                    for item in plain.get("items").and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(task) = item.get("id").and_then(Value::as_str) {
+                            note_gone(&mut gone, task, at);
+                        }
+                    }
+                    for series in plain.get("seriesIds").and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(series) = series.as_str() {
+                            note_gone(&mut gone, series, at);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        (!docs.is_empty()).then(|| Self::build(docs))
+        // a later create/edit/restore (e.g. an undone delete) outweighs an earlier deletion
+        gone.retain(|id, at| match (alive.get(id), *at) {
+            (None, _) => true,
+            (Some(up), Some(del)) => del > *up,
+            (Some(_), None) => false,
+        });
+        (!docs.is_empty()).then(|| Self::build(docs, &gone))
     }
 
-    fn build(docs: Vec<(String, serde_json::Map<String, Value>)>) -> LocalTasks {
-        let mut out = LocalTasks::default();
+    /// `gone`: tasks Tweek reports deleted, with when. A task edited after that time
+    /// (an undone delete) is kept.
+    fn build(docs: Vec<(String, serde_json::Map<String, Value>)>, gone: &Gone) -> LocalTasks {
+        let mut out = LocalTasks { gone: gone.keys().cloned().collect(), ..LocalTasks::default() };
+        // reported deleted at or after the doc's own last edit
+        let reported = |id: &str, m: &serde_json::Map<String, Value>| {
+            gone.get(id).is_some_and(|&at| {
+                let edited = ["editedAt", "updatedAt"].iter().filter_map(|k| m.get(*k).and_then(timestamp)).max();
+                match at {
+                    None => true,
+                    Some(at) => edited.is_none_or(|e| e <= at),
+                }
+            })
+        };
         let mut extra_missing: HashMap<String, HashSet<NaiveDate>> = HashMap::new();
         // series whose base an occurrence reports as deleted
         let mut dead_series: HashSet<String> = HashSet::new();
@@ -82,6 +140,9 @@ impl LocalTasks {
                 .map(|a| a.iter().filter_map(|d| d.as_str().and_then(parse_ymd)).collect())
                 .unwrap_or_default();
             let base_deleted = m.get("isBaseDeleted").and_then(Value::as_bool).unwrap_or(false);
+            // the task itself, or (for a stored occurrence) its whole series, was deleted
+            let series_gone = m.get("recurringTodoId").and_then(Value::as_str).is_some_and(|s| reported(s, &m));
+            let reported_gone = reported(&id, &m) || series_gone;
             let mut keep: serde_json::Map<String, Value> =
                 m.iter().filter(|(k, _)| KEEP.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
             keep.insert("id".into(), Value::String(id.clone()));
@@ -89,7 +150,8 @@ impl LocalTasks {
             let Some(cal_id) = task.calendar_id.clone() else { continue };
             let cal = out.cals.entry(cal_id).or_default();
             if let Some(series) = &task.recurring_todo_id {
-                // a stored occurrence: the series skips the day it stands for
+                // a stored occurrence: the series skips the day it stands for (also when the
+                // occurrence itself was deleted)
                 cal.stored.insert(id.clone());
                 extra_missing.entry(series.clone()).or_default().extend(missing.iter().copied());
                 if base_deleted {
@@ -98,12 +160,12 @@ impl LocalTasks {
             }
             let is_series = task.recurring_todo_id.is_none() && (task.freq.unwrap_or(0) > 0 || task.recurrence.as_deref().is_some_and(|r| !r.is_empty()));
             if is_series {
-                if !task.is_deleted() && !base_deleted {
+                if !task.is_deleted() && !base_deleted && !reported_gone {
                     series_docs.push((task, missing));
                 }
                 continue;
             }
-            if task.is_deleted() {
+            if task.is_deleted() || reported_gone {
                 continue;
             }
             match task.date.as_deref().and_then(parse_ymd) {
@@ -145,8 +207,8 @@ impl LocalTasks {
                 continue;
             }
             let occ_id = format!("{}_{ymd}", s.base.id);
-            if cal.stored.contains(&occ_id) {
-                continue; // stored version is in by_day (on whatever date it now has)
+            if cal.stored.contains(&occ_id) || self.gone.contains(&occ_id) {
+                continue; // stored version is in by_day (on whatever date it now has), or deleted
             }
             let mut t = s.base.clone();
             t.id = occ_id;
@@ -165,6 +227,23 @@ impl LocalTasks {
         }
         tasks
     }
+}
+
+/// Task or series id -> when Tweek reported it deleted (None: time unknown).
+type Gone = HashMap<String, Option<DateTime<Utc>>>;
+
+fn note_gone(gone: &mut Gone, id: &str, at: Option<&Value>) {
+    let at = at.and_then(timestamp);
+    let slot = gone.entry(id.to_string()).or_insert(at);
+    // keep the latest report; an unknown time counts as "after every edit"
+    *slot = match (*slot, at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    };
+}
+
+fn timestamp(v: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(v.as_str()?).ok().map(|t| t.with_timezone(&Utc))
 }
 
 // ---- recurrence --------------------------------------------------------------------
@@ -407,7 +486,7 @@ mod tests {
             doc("dead", serde_json::json!({"calendarId": "c", "text": "Gone series", "done": false, "dtStart": "2026-12-01", "freq": 1})),
             doc("dead_20261205", serde_json::json!({"calendarId": "c", "text": "Gone series", "done": false, "date": "2026-12-05", "recurringTodoId": "dead", "deleted": true, "isBaseDeleted": true})),
             doc("l", serde_json::json!({"calendarId": "c", "text": "Someday", "done": false, "date": null, "listId": "L1"})),
-        ]);
+        ], &Gone::new());
         let ids = |day: &str| -> Vec<String> { lt.day("c", d(day)).into_iter().map(|t| t.id).collect() };
         assert_eq!(ids("2026-12-18"), vec!["a", "s_20261218"]);
         assert_eq!(ids("2026-12-11"), vec!["s_20261211"], "stored occurrence replaces the computed one");
@@ -417,5 +496,45 @@ mod tests {
         let virt = &lt.day("c", d("2026-12-18"))[1];
         assert!(virt.is_virtual && !virt.done && virt.recurring_todo_id.as_deref() == Some("s"));
     }
+
+    #[test]
+    fn tasks_tweek_reports_deleted_are_hidden() {
+        let doc = |id: &str, v: Value| (id.to_string(), v.as_object().unwrap().clone());
+        let at = |s: &str| Some(timestamp(&Value::String(s.into())).unwrap());
+        let mut gone = Gone::new();
+        // deleted on another device: only the change feed knows, the cached copy looks alive
+        gone.insert("run".into(), at("2026-12-18T16:09:45.441Z"));
+        // deleted, then brought back (edited after the delete)
+        gone.insert("back".into(), at("2026-12-18T10:00:00Z"));
+        // deletion time unknown
+        gone.insert("old".into(), None);
+        // one occurrence of a series, and a whole series
+        gone.insert("s_20261218".into(), at("2026-12-17T00:00:00Z"));
+        gone.insert("dead".into(), at("2026-12-17T00:00:00Z"));
+        // a day of a series deleted elsewhere, never stored here
+        gone.insert("s_20261221".into(), at("2026-12-17T00:00:00Z"));
+        let lt = LocalTasks::build(
+            vec![
+                doc("run", serde_json::json!({"calendarId": "c", "text": "Run", "done": false, "date": "2026-12-19", "updatedAt": "2026-12-17T14:44:24.752Z"})),
+                doc("back", serde_json::json!({"calendarId": "c", "text": "Back", "done": false, "date": "2026-12-19", "editedAt": "2026-12-18T11:00:00Z"})),
+                doc("old", serde_json::json!({"calendarId": "c", "text": "Old", "done": false, "date": "2026-12-19", "updatedAt": "2026-12-01T00:00:00Z"})),
+                doc("keep", serde_json::json!({"calendarId": "c", "text": "Keep", "done": false, "date": "2026-12-19"})),
+                doc("s", serde_json::json!({"calendarId": "c", "text": "Daily", "done": false, "dtStart": "2026-12-01", "freq": 1})),
+                doc("s_20261218", serde_json::json!({"calendarId": "c", "text": "Daily", "done": false, "date": "2026-12-18", "recurringTodoId": "s"})),
+                doc("dead", serde_json::json!({"calendarId": "c", "text": "Gone series", "done": false, "dtStart": "2026-12-01", "freq": 1})),
+                // a stored (ticked) day of the deleted series, not flagged itself
+                doc("dead_20261210", serde_json::json!({"calendarId": "c", "text": "Gone series", "done": true, "date": "2026-12-10", "recurringTodoId": "dead", "updatedAt": "2026-12-10T08:00:00Z"})),
+            ],
+            &gone,
+        );
+        let ids = |day: &str| -> Vec<String> { lt.day("c", d(day)).into_iter().map(|t| t.id).collect() };
+        assert_eq!(ids("2026-12-19"), vec!["back", "keep", "s_20261219"]);
+        assert!(ids("2026-12-18").is_empty(), "deleted occurrence is neither shown nor recomputed");
+        assert_eq!(ids("2026-12-20"), vec!["s_20261220"], "the deleted series computes nothing");
+        assert!(ids("2026-12-10").iter().all(|i| i != "dead_20261210"), "stored days of a deleted series are hidden");
+        assert!(ids("2026-12-21").is_empty(), "a day deleted elsewhere is not computed");
+    }
 }
+
+
 
